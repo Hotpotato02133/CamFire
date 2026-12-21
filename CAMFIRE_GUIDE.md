@@ -28,8 +28,7 @@ CamFire turns an Android smartphone's rear camera into a live-action first-perso
 | **Aim & Proximity** | `deviceorientationabsolute` + Geolocation API | True magnetic north heading and outdoor range checks | Throttle broadcasts; pair with QR/host-confirm indoors |
 | **Audio & Haptics** | Web Audio API + `navigator.vibrate` | Zero-latency synthesized gunshot/reload sounds & recoil pulses | Unlock `AudioContext` on the first button tap |
 | **Screen & Lock** | Fullscreen API + `screen.orientation.lock("landscape")` + Wake Lock | Borderless landscape gameplay and awake screen | Re-acquire `WakeLockSentinel` on `visibilitychange` |
-| **Auth & Database** | Supabase Free (Postgres + RLS + Anonymous/Email Auth) | Player sessions, rooms, loadouts, and match summaries | Open/ping project periodically to avoid 7-day pause |
-| **Realtime Sync** | Supabase Realtime (Broadcast Channels) | Low-latency `fire`, `reload`, `hit`, and `respawn` relays | Event-driven messages only; stay under 200 concurrent / 2M msg/mo |
+| **Database & Realtime** | Convex Free (Reactive DB + Queries + Mutations) | Rooms, players, loadouts, live state & event sync over WebSockets | Generous free tier; no 7-day auto-pause |
 | **Web Hosting** | Vercel Hobby or Netlify Free (optional alongside APK) | HTTPS hosting for PWA link/QR sharing | Respect non-commercial/monthly credit limits |
 | **Android Native Wrap** | Capacitor + Android Studio / Gradle | Compiles the web build into a signed, side-loadable `.apk` | $0 sideload distribution via GitHub Releases |
 
@@ -49,13 +48,14 @@ camfire/
 │   │   ├── Lobby.tsx
 │   │   └── FpsHud.tsx
 │   ├── lib/
-│   │   ├── supabase.ts
+│   │   ├── convex.ts
+│   │   ├── multiplayer.ts
 │   │   └── hitResolution.ts
 │   ├── App.tsx
 │   └── main.tsx
-├── supabase/
-│   └── migrations/
-│       └── 001_init.sql
+├── convex/
+│   ├── schema.ts
+│   └── rooms.ts
 ├── .env.example
 ├── capacitor.config.ts
 ├── package.json
@@ -67,15 +67,14 @@ camfire/
 npm create vite@latest camfire -- --template react-ts
 cd camfire
 npm install
-npm install @supabase/supabase-js lucide-react
+npm install convex lucide-react
 npm install -D tailwindcss @tailwindcss/vite
 npm install @capacitor/core @capacitor/cli @capacitor/android
 ```
 
 Create `.env.example` (never commit real secrets to Git):
 ```env
-VITE_SUPABASE_URL=https://your-project-ref.supabase.co
-VITE_SUPABASE_ANON_KEY=your-public-anon-key
+VITE_CONVEX_URL=https://your-deployment.convex.cloud
 ```
 
 ---

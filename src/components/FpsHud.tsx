@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
 import {
   Compass,
   Crosshair,
@@ -10,7 +11,6 @@ import {
   VolumeX,
   RefreshCw,
 } from 'lucide-react';
-import type { RealtimeChannel } from '@supabase/supabase-js';
 import { WEAPON_LIST, WEAPON_MAP, type FireMode, type WeaponId } from '../lib/weapons';
 import {
   applyYawCalibration,
@@ -21,18 +21,15 @@ import {
   type TargetState,
 } from '../lib/hitResolution';
 import { soundEngine, triggerHaptics } from '../lib/audio';
+import { isConvexConfigured, roomsApi } from '../lib/convex';
 import {
   assignSectorBearings,
-  createRoomChannel,
   createShotId,
-  type FirePayload,
-  type HitBlockedPayload,
-  type HitConfirmPayload,
-  type PeerLiveState,
-  type PlayerStatePayload,
-  type RespawnPayload,
+  type ActiveMatchSession,
+  type MatchEventRecord,
+  type RoomPlayerRecord,
+  type RoomStateSnapshot,
 } from '../lib/multiplayer';
-import type { ActiveMatchSession } from './Lobby';
 import { WeaponOverlay } from './WeaponOverlay';
 
 const INITIAL_TARGETS: TargetState[] = [
@@ -47,20 +44,119 @@ interface HitFeedback {
   damage: number;
 }
 
+interface ConvexSyncActions {
+  fireShot: (args: {
+    shotId: string;
+    weaponId: WeaponId;
+    yawDeg: number;
+    pitchDeg: number;
+  }) => void;
+  respawn: () => void;
+}
+
+interface ConvexMatchSyncProps {
+  roomId: string;
+  roomCode: string;
+  userId: string;
+  stateRef: React.MutableRefObject<{
+    yawDeg: number;
+    pitchDeg: number;
+    inCover: boolean;
+    hp: number;
+    alive: boolean;
+    weaponId: WeaponId;
+  }>;
+  onPlayersUpdate: (players: RoomPlayerRecord[]) => void;
+  onEvent: (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => void;
+  onActionsReady: (actions: ConvexSyncActions | null) => void;
+}
+
+function ConvexMatchSync({
+  roomId,
+  roomCode,
+  userId,
+  stateRef,
+  onPlayersUpdate,
+  onEvent,
+  onActionsReady,
+}: ConvexMatchSyncProps) {
+  const snapshot = useQuery(roomsApi.getRoomState, { code: roomCode }) as
+    | RoomStateSnapshot
+    | null
+    | undefined;
+  const updatePlayerState = useMutation(roomsApi.updatePlayerState);
+  const fireShot = useMutation(roomsApi.fireShot);
+  const recordHit = useMutation(roomsApi.recordHit);
+  const respawnPlayer = useMutation(roomsApi.respawnPlayer);
+  const seenIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    onActionsReady({
+      fireShot: (args) => {
+        void fireShot({
+          roomId,
+          actorId: userId,
+          ...args,
+        });
+      },
+      respawn: () => {
+        void respawnPlayer({ roomId, userId });
+      },
+    });
+    return () => onActionsReady(null);
+  }, [fireShot, onActionsReady, respawnPlayer, roomId, userId]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    onPlayersUpdate(snapshot.players);
+    snapshot.events.forEach((ev) => {
+      if (seenIdsRef.current.has(ev._id)) return;
+      seenIdsRef.current.add(ev._id);
+      if (seenIdsRef.current.size > 300) seenIdsRef.current.clear();
+      onEvent(ev, (args) => {
+        void recordHit({ roomId, ...args });
+      });
+    });
+  }, [onEvent, onPlayersUpdate, recordHit, roomId, snapshot]);
+
+  // 1 Hz state sync to Convex
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const s = stateRef.current;
+      void updatePlayerState({
+        roomId,
+        userId,
+        weaponId: s.weaponId,
+        yawDeg: s.yawDeg,
+        pitchDeg: s.pitchDeg,
+        isInCover: s.inCover,
+        hp: s.hp,
+        isAlive: s.alive,
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [roomId, stateRef, updatePlayerState, userId]);
+
+  return null;
+}
+
 interface FpsHudProps {
   session: ActiveMatchSession;
   onExitToLobby: () => void;
 }
 
 export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
-  const isMultiplayer = session.mode === 'multiplayer' && Boolean(session.room);
+  const isMultiplayer =
+    isConvexConfigured &&
+    session.mode === 'multiplayer' &&
+    Boolean(session.roomId && session.roomCode);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
-  const channelRef = useRef<RealtimeChannel | null>(null);
   const autoFireTimerRef = useRef<number | null>(null);
   const reloadTimerRef = useRef<number | null>(null);
   const lastShotAtRef = useRef(0);
   const dragStartRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
-  const seenShotIdsRef = useRef<Set<string>>(new Set());
+  const convexActionsRef = useRef<ConvexSyncActions | null>(null);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [hasSensor, setHasSensor] = useState(false);
@@ -102,45 +198,20 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   const [pitchDeg, setPitchDeg] = useState(0);
   const yawDeg = applyYawCalibration(rawYawDeg, yawOffsetDeg);
 
-  // Refs for latest sensor/state inside realtime listeners
   const stateRef = useRef({ yawDeg, pitchDeg, inCover, hp, alive, weaponId: weapon.id });
   useEffect(() => {
     stateRef.current = { yawDeg, pitchDeg, inCover, hp, alive, weaponId: weapon.id };
   }, [yawDeg, pitchDeg, inCover, hp, alive, weapon.id]);
 
-  // Solo targets
   const [targets, setTargets] = useState<TargetState[]>(INITIAL_TARGETS);
+  const [peerPlayers, setPeerPlayers] = useState<RoomPlayerRecord[]>(session.players ?? []);
   const [score, setScore] = useState(0);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
-  // Multiplayer peers
   const sectorMap = useMemo(
-    () => (session.players ? assignSectorBearings(session.players, session.userId) : {}),
-    [session.players, session.userId],
+    () => assignSectorBearings(peerPlayers, session.userId),
+    [peerPlayers, session.userId],
   );
-  const [peers, setPeers] = useState<Record<string, PeerLiveState>>(() => {
-    if (!isMultiplayer || !session.players) return {};
-    const initial: Record<string, PeerLiveState> = {};
-    session.players
-      .filter((p) => p.user_id !== session.userId)
-      .forEach((p) => {
-        initial[p.user_id] = {
-          userId: p.user_id,
-          callsign: p.callsign,
-          weaponId: p.weapon_id,
-          yawDeg: 0,
-          pitchDeg: 0,
-          inCover: p.is_in_cover,
-          hp: p.hp,
-          alive: p.is_alive,
-          kills: p.kills,
-          deaths: p.deaths,
-          sectorBearingDeg: sectorMap[p.user_id] ?? 0,
-          lastSeenTs: Date.now(),
-        };
-      });
-    return initial;
-  });
 
   const showBanner = useCallback((msg: string) => {
     setStatusBanner(msg);
@@ -256,67 +327,27 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         setHp(100);
         setAlive(true);
         showBanner('RESPAWNED');
-        void channelRef.current?.send({
-          type: 'broadcast',
-          event: 'respawn',
-          payload: { userId: session.userId, hp: 100, ts: Date.now() } satisfies RespawnPayload,
-        });
+        convexActionsRef.current?.respawn();
       }
     }, 1000);
     return () => window.clearTimeout(t);
-  }, [alive, respawnSec, session.userId, showBanner]);
+  }, [alive, respawnSec, showBanner]);
 
-  // Supabase Realtime Broadcast Channel (Phase 2)
-  useEffect(() => {
-    if (!isMultiplayer || !session.room) return;
-    const channel = createRoomChannel(session.room.code);
-    channelRef.current = channel;
-    if (!channel) return;
-
-    channel
-      .on('broadcast', { event: 'player_state' }, ({ payload }) => {
-        const p = payload as PlayerStatePayload;
-        if (p.userId === session.userId) return;
-        setPeers((prev) => {
-          const existing = prev[p.userId];
-          return {
-            ...prev,
-            [p.userId]: {
-              userId: p.userId,
-              callsign: p.callsign || existing?.callsign || 'OP',
-              weaponId: p.weaponId,
-              yawDeg: p.yawDeg,
-              pitchDeg: p.pitchDeg,
-              inCover: p.inCover,
-              hp: p.hp,
-              alive: p.alive,
-              kills: existing?.kills ?? 0,
-              deaths: existing?.deaths ?? 0,
-              sectorBearingDeg: existing?.sectorBearingDeg ?? sectorMap[p.userId] ?? 0,
-              lastSeenTs: p.ts,
-            },
-          };
-        });
-      })
-      .on('broadcast', { event: 'fire' }, ({ payload }) => {
-        const f = payload as FirePayload;
-        if (f.userId === session.userId || seenShotIdsRef.current.has(f.shotId)) return;
-        seenShotIdsRef.current.add(f.shotId);
-        if (seenShotIdsRef.current.size > 200) seenShotIdsRef.current.clear();
-
+  const handleConvexEvent = useCallback(
+    (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => {
+      if (ev.type === 'fire' && ev.actorId !== session.userId && ev.weaponId && ev.shotId) {
         const self = stateRef.current;
         if (!self.alive) return;
-
-        // Target-authority check: evaluate shooter's fired vector against our sector bearing relative to them
-        const shooterWeapon = WEAPON_MAP[f.weaponId];
+        const shooterWeapon = WEAPON_MAP[ev.weaponId];
         if (!shooterWeapon) return;
+
         const result = evaluateShot(
-          f.yawDeg,
-          f.pitchDeg,
+          ev.yawDeg ?? 0,
+          ev.pitchDeg ?? 0,
           {
             id: session.userId,
             label: session.callsign,
-            bearingDeg: normalize360((sectorMap[f.userId] ?? 0) + 180),
+            bearingDeg: normalize360((sectorMap[ev.actorId] ?? 0) + 180),
             pitchDeg: self.pitchDeg,
             hp: self.hp,
             maxHp: 100,
@@ -328,15 +359,16 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
         if (result.blocked) {
           soundEngine.playBlocked();
-          void channel.send({
-            type: 'broadcast',
-            event: 'hit_blocked',
-            payload: { shotId: f.shotId, shooterId: f.userId, targetId: session.userId } satisfies HitBlockedPayload,
+          recordHit({
+            shotId: ev.shotId,
+            shooterId: ev.actorId,
+            targetId: session.userId,
+            blocked: true,
+            damage: 0,
+            nextHp: self.hp,
+            isKill: false,
           });
-          return;
-        }
-
-        if (result.hit) {
+        } else if (result.hit) {
           const nextHp = Math.max(0, self.hp - result.damage);
           const isKill = nextHp === 0;
           setHp(nextHp);
@@ -347,86 +379,30 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
             setRespawnSec(10);
             showBanner('ELIMINATED — RESPAWN IN 10s');
           }
-          void channel.send({
-            type: 'broadcast',
-            event: 'hit_confirm',
-            payload: {
-              shotId: f.shotId,
-              shooterId: f.userId,
-              targetId: session.userId,
-              damage: result.damage,
-              nextHp,
-              isKill,
-              zone: result.zone === 'center' ? 'center' : 'body',
-            } satisfies HitConfirmPayload,
+          recordHit({
+            shotId: ev.shotId,
+            shooterId: ev.actorId,
+            targetId: session.userId,
+            blocked: false,
+            damage: result.damage,
+            nextHp,
+            isKill,
+            zone: result.zone === 'center' ? 'center' : 'body',
           });
         }
-      })
-      .on('broadcast', { event: 'hit_confirm' }, ({ payload }) => {
-        const h = payload as HitConfirmPayload;
-        if (h.shooterId === session.userId) {
-          soundEngine.playHitmarker(h.zone === 'center');
-          setHitFeedback({ id: Date.now(), kind: h.zone, damage: h.damage });
-          setScore((s) => s + h.damage);
-          if (h.isKill) showBanner('ELIMINATION!');
-        }
-        setPeers((prev) => {
-          const target = prev[h.targetId];
-          if (!target) return prev;
-          return {
-            ...prev,
-            [h.targetId]: {
-              ...target,
-              hp: h.nextHp,
-              alive: !h.isKill,
-              deaths: h.isKill ? target.deaths + 1 : target.deaths,
-            },
-          };
-        });
-      })
-      .on('broadcast', { event: 'hit_blocked' }, ({ payload }) => {
-        const b = payload as HitBlockedPayload;
-        if (b.shooterId === session.userId) {
-          soundEngine.playBlocked();
-          setHitFeedback({ id: Date.now(), kind: 'blocked', damage: 0 });
-        }
-      })
-      .on('broadcast', { event: 'respawn' }, ({ payload }) => {
-        const r = payload as RespawnPayload;
-        setPeers((prev) => {
-          const peer = prev[r.userId];
-          if (!peer) return prev;
-          return { ...prev, [r.userId]: { ...peer, hp: r.hp, alive: true } };
-        });
-      })
-      .subscribe();
-
-    // Throttled 1 Hz state broadcast (free-tier safe)
-    const heartbeat = window.setInterval(() => {
-      const s = stateRef.current;
-      void channel.send({
-        type: 'broadcast',
-        event: 'player_state',
-        payload: {
-          userId: session.userId,
-          callsign: session.callsign,
-          weaponId: s.weaponId,
-          yawDeg: s.yawDeg,
-          pitchDeg: s.pitchDeg,
-          inCover: s.inCover,
-          hp: s.hp,
-          alive: s.alive,
-          ts: Date.now(),
-        } satisfies PlayerStatePayload,
-      });
-    }, 1000);
-
-    return () => {
-      window.clearInterval(heartbeat);
-      void channel.unsubscribe();
-      channelRef.current = null;
-    };
-  }, [isMultiplayer, sectorMap, session.callsign, session.room, session.userId, showBanner]);
+      } else if (ev.type === 'hit_confirm' && ev.actorId === session.userId) {
+        const zone = ev.zone === 'center' ? 'center' : 'body';
+        soundEngine.playHitmarker(zone === 'center');
+        setHitFeedback({ id: ev.createdAt, kind: zone, damage: ev.damage ?? 0 });
+        setScore((s) => s + (ev.damage ?? 0));
+        if (ev.isKill) showBanner('ELIMINATION!');
+      } else if (ev.type === 'hit_blocked' && ev.actorId === session.userId) {
+        soundEngine.playBlocked();
+        setHitFeedback({ id: ev.createdAt, kind: 'blocked', damage: 0 });
+      }
+    },
+    [sectorMap, session.callsign, session.userId, showBanner],
+  );
 
   // Reload progress animation
   useEffect(() => {
@@ -473,21 +449,13 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     soundEngine.playReloadStart();
     triggerHaptics([20, 40, 20]);
 
-    if (isMultiplayer) {
-      void channelRef.current?.send({
-        type: 'broadcast',
-        event: 'reload',
-        payload: { userId: session.userId, weaponId: weapon.id, ts: Date.now() },
-      });
-    }
-
     reloadTimerRef.current = window.setTimeout(() => {
       setAmmoByWeapon((prev) => ({ ...prev, [weapon.id]: weapon.magSize }));
       setIsReloading(false);
       soundEngine.playReloadComplete();
       triggerHaptics([30]);
     }, weapon.reloadMs);
-  }, [alive, ammo, isMultiplayer, isReloading, session.userId, stowed, stopAutoFire, weapon]);
+  }, [alive, ammo, isReloading, stowed, stopAutoFire, weapon]);
 
   const fireOnce = useCallback(() => {
     if (stowed || inCover || isReloading || !alive) return;
@@ -510,18 +478,11 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
       setShakeSeq((s) => s + 1);
 
       if (isMultiplayer) {
-        const shotId = createShotId(session.userId);
-        void channelRef.current?.send({
-          type: 'broadcast',
-          event: 'fire',
-          payload: {
-            shotId,
-            userId: session.userId,
-            weaponId: weapon.id,
-            yawDeg,
-            pitchDeg,
-            ts: Date.now(),
-          } satisfies FirePayload,
+        convexActionsRef.current?.fireShot({
+          shotId: createShotId(session.userId),
+          weaponId: weapon.id,
+          yawDeg,
+          pitchDeg,
         });
       } else {
         setTargets((currentTargets) => {
@@ -601,7 +562,6 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     showBanner('TARGETS RESET');
   };
 
-  // Desktop fallback drag-to-aim
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (hasSensor || e.target !== e.currentTarget) return;
     dragStartRef.current = { x: e.clientX, y: e.clientY, yaw: rawYawDeg, pitch: pitchDeg };
@@ -618,20 +578,22 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   };
 
   const displayedTargets: TargetState[] = isMultiplayer
-    ? Object.values(peers).map((p) => ({
-        id: p.userId,
-        label: p.callsign,
-        bearingDeg: p.sectorBearingDeg,
-        pitchDeg: p.pitchDeg,
-        hp: p.hp,
-        maxHp: 100,
-        inCover: p.inCover,
-        alive: p.alive,
-      }))
+    ? peerPlayers
+        .filter((p) => p.userId !== session.userId)
+        .map((p) => ({
+          id: p.userId,
+          label: p.callsign,
+          bearingDeg: sectorMap[p.userId] ?? 0,
+          pitchDeg: p.pitchDeg,
+          hp: p.hp,
+          maxHp: 100,
+          inCover: p.isInCover,
+          alive: p.isAlive,
+        }))
     : targets;
 
   const aliveCount = isMultiplayer
-    ? Object.values(peers).filter((p) => p.alive).length + (alive ? 1 : 0)
+    ? peerPlayers.filter((p) => p.isAlive).length
     : targets.filter((t) => t.alive).length;
 
   return (
@@ -639,6 +601,20 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
       key={shakeSeq}
       className={`relative h-[100dvh] w-full overflow-hidden bg-[#090a0c] ${shakeSeq > 0 ? 'animate-hud-shake' : ''}`}
     >
+      {isMultiplayer && session.roomId && session.roomCode && (
+        <ConvexMatchSync
+          roomId={session.roomId}
+          roomCode={session.roomCode}
+          userId={session.userId}
+          stateRef={stateRef}
+          onPlayersUpdate={setPeerPlayers}
+          onEvent={handleConvexEvent}
+          onActionsReady={(actions) => {
+            convexActionsRef.current = actions;
+          }}
+        />
+      )}
+
       {/* Rear Camera Viewport */}
       <video
         ref={videoRef}
@@ -670,7 +646,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         className="absolute inset-0 z-10 cursor-crosshair"
       />
 
-      {/* Incoming damage red flash */}
+      {/* Incoming damage flash */}
       {damageFlashSeq > 0 && (
         <div
           key={damageFlashSeq}
@@ -799,11 +775,10 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         <div className="flex items-center gap-1.5">
           <div className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-neutral-950/80 px-2 py-1 text-[11px] font-bold tracking-widest text-amber-400">
             <Crosshair className="h-3.5 w-3.5" />
-            <span>{isMultiplayer && session.room ? session.room.code : 'SOLO'}</span>
+            <span>{isMultiplayer && session.roomCode ? session.roomCode : 'SOLO'}</span>
           </div>
           <div className="rounded-lg border border-neutral-800 bg-neutral-950/80 px-2 py-1 text-[11px] font-semibold text-neutral-200">
-            HP{' '}
-            <span className={`ml-0.5 ${hp > 40 ? 'text-emerald-400' : 'text-red-400'}`}>{hp}</span>
+            HP <span className={`ml-0.5 ${hp > 40 ? 'text-emerald-400' : 'text-red-400'}`}>{hp}</span>
           </div>
           <div className="hidden rounded-lg border border-neutral-800 bg-neutral-950/80 px-2 py-1 text-[11px] font-semibold text-neutral-200 sm:block">
             {isMultiplayer ? `ALIVE ${aliveCount}` : `SCORE ${score}`}
@@ -928,7 +903,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
       {!stowed && alive && (
         <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
           <div className="flex items-center gap-2">
-            <div className="rounded-xl border border-neutral-700 bg-neutral-950/85 px-3 py-1.5 font-mono text-right">
+            <div className="rounded-xl border border-neutral-700 bg-neutral-950/85 px-3 py-1.5 text-right font-mono">
               <div className="text-lg font-black leading-none text-white">
                 {ammo}
                 <span className="text-xs font-normal text-neutral-400"> / {weapon.magSize}</span>
@@ -939,7 +914,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
               type="button"
               onClick={handleReload}
               disabled={isReloading || ammo >= weapon.magSize}
-              className="relative cursor-pointer overflow-hidden rounded-xl border border-neutral-600 bg-neutral-950/85 px-3.5 py-2.5 text-xs font-bold uppercase tracking-wider text-neutral-200 disabled:opacity-50 active:scale-95"
+              className="relative cursor-pointer overflow-hidden rounded-xl border border-neutral-600 bg-neutral-950/85 px-3.5 py-2.5 text-xs font-bold uppercase tracking-wider text-neutral-200 active:scale-95 disabled:opacity-50"
             >
               {isReloading && (
                 <div
