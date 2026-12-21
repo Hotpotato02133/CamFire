@@ -1,0 +1,10 @@
+{
+  "name": "CamFire",
+  "short_name": "CamFire",
+  "description": "18+ indoor live-camera first-person shooter prototype",
+  "start_url": "/",
+  "display": "fullscreen",
+  "orientation": "landscape",
+  "background_color": "#090a0c",
+  "theme_color": "#090a0c"
+}
