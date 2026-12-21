@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { AgeGate } from './components/AgeGate';
+import { Lobby, type ActiveMatchSession } from './components/Lobby';
 import { FpsHud } from './components/FpsHud';
 import { soundEngine } from './lib/audio';
 
@@ -8,12 +9,12 @@ interface DeviceOrientationEventWithPermission extends DeviceOrientationEvent {
 }
 
 export function App() {
-  const [entered, setEntered] = useState(false);
+  const [ageVerified, setAgeVerified] = useState(false);
+  const [session, setSession] = useState<ActiveMatchSession | null>(null);
 
-  const handleConfirm = async () => {
+  const handleConfirmAge = async () => {
     soundEngine.unlock();
 
-    // Request fullscreen + landscape lock on supported Android browsers
     try {
       await document.documentElement.requestFullscreen?.();
     } catch {
@@ -25,10 +26,9 @@ export function App() {
       };
       await orientation.lock?.('landscape');
     } catch {
-      // Ignore if unsupported (e.g. desktop / non-fullscreen)
+      // Ignore if unsupported
     }
 
-    // Request motion permission on devices that require explicit prompt
     const orientCtor = DeviceOrientationEvent as unknown as DeviceOrientationEventWithPermission;
     if (typeof orientCtor.requestPermission === 'function') {
       try {
@@ -38,14 +38,18 @@ export function App() {
       }
     }
 
-    setEntered(true);
+    setAgeVerified(true);
   };
 
-  if (!entered) {
-    return <AgeGate onConfirm={() => void handleConfirm()} />;
+  if (!ageVerified) {
+    return <AgeGate onConfirm={() => void handleConfirmAge()} />;
   }
 
-  return <FpsHud />;
+  if (!session) {
+    return <Lobby onEnterMatch={setSession} />;
+  }
+
+  return <FpsHud session={session} onExitToLobby={() => setSession(null)} />;
 }
 
 export default App;

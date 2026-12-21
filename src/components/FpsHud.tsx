@@ -1,15 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
 import {
   Compass,
   Crosshair,
   EyeOff,
+  LogOut,
   RotateCcw,
   Shield,
   Volume2,
   VolumeX,
   RefreshCw,
 } from 'lucide-react';
-import { WEAPON_LIST, type FireMode, type WeaponId } from '../lib/weapons';
+import { WEAPON_LIST, WEAPON_MAP, type FireMode, type WeaponId } from '../lib/weapons';
 import {
   applyYawCalibration,
   evaluateShot,
@@ -19,6 +21,15 @@ import {
   type TargetState,
 } from '../lib/hitResolution';
 import { soundEngine, triggerHaptics } from '../lib/audio';
+import { isConvexConfigured, roomsApi } from '../lib/convex';
+import {
+  assignSectorBearings,
+  createShotId,
+  type ActiveMatchSession,
+  type MatchEventRecord,
+  type RoomPlayerRecord,
+  type RoomStateSnapshot,
+} from '../lib/multiplayer';
 import { WeaponOverlay } from './WeaponOverlay';
 
 const INITIAL_TARGETS: TargetState[] = [
@@ -33,19 +44,130 @@ interface HitFeedback {
   damage: number;
 }
 
-export function FpsHud() {
+interface ConvexSyncActions {
+  fireShot: (args: {
+    shotId: string;
+    weaponId: WeaponId;
+    yawDeg: number;
+    pitchDeg: number;
+  }) => void;
+  respawn: () => void;
+}
+
+interface ConvexMatchSyncProps {
+  roomId: string;
+  roomCode: string;
+  userId: string;
+  stateRef: React.MutableRefObject<{
+    yawDeg: number;
+    pitchDeg: number;
+    inCover: boolean;
+    hp: number;
+    alive: boolean;
+    weaponId: WeaponId;
+  }>;
+  onPlayersUpdate: (players: RoomPlayerRecord[]) => void;
+  onEvent: (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => void;
+  onActionsReady: (actions: ConvexSyncActions | null) => void;
+}
+
+function ConvexMatchSync({
+  roomId,
+  roomCode,
+  userId,
+  stateRef,
+  onPlayersUpdate,
+  onEvent,
+  onActionsReady,
+}: ConvexMatchSyncProps) {
+  const snapshot = useQuery(roomsApi.getRoomState, { code: roomCode }) as
+    | RoomStateSnapshot
+    | null
+    | undefined;
+  const updatePlayerState = useMutation(roomsApi.updatePlayerState);
+  const fireShot = useMutation(roomsApi.fireShot);
+  const recordHit = useMutation(roomsApi.recordHit);
+  const respawnPlayer = useMutation(roomsApi.respawnPlayer);
+  const seenIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    onActionsReady({
+      fireShot: (args) => {
+        void fireShot({
+          roomId,
+          actorId: userId,
+          ...args,
+        });
+      },
+      respawn: () => {
+        void respawnPlayer({ roomId, userId });
+      },
+    });
+    return () => onActionsReady(null);
+  }, [fireShot, onActionsReady, respawnPlayer, roomId, userId]);
+
+  useEffect(() => {
+    if (!snapshot) return;
+    onPlayersUpdate(snapshot.players);
+    snapshot.events.forEach((ev) => {
+      if (seenIdsRef.current.has(ev._id)) return;
+      seenIdsRef.current.add(ev._id);
+      if (seenIdsRef.current.size > 300) seenIdsRef.current.clear();
+      onEvent(ev, (args) => {
+        void recordHit({ roomId, ...args });
+      });
+    });
+  }, [onEvent, onPlayersUpdate, recordHit, roomId, snapshot]);
+
+  // 1 Hz state sync to Convex
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      const s = stateRef.current;
+      void updatePlayerState({
+        roomId,
+        userId,
+        weaponId: s.weaponId,
+        yawDeg: s.yawDeg,
+        pitchDeg: s.pitchDeg,
+        isInCover: s.inCover,
+        hp: s.hp,
+        isAlive: s.alive,
+      });
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [roomId, stateRef, updatePlayerState, userId]);
+
+  return null;
+}
+
+interface FpsHudProps {
+  session: ActiveMatchSession;
+  onExitToLobby: () => void;
+}
+
+export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
+  const isMultiplayer =
+    isConvexConfigured &&
+    session.mode === 'multiplayer' &&
+    Boolean(session.roomId && session.roomCode);
+
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const autoFireTimerRef = useRef<number | null>(null);
   const reloadTimerRef = useRef<number | null>(null);
   const lastShotAtRef = useRef(0);
   const dragStartRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
+  const convexActionsRef = useRef<ConvexSyncActions | null>(null);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [hasSensor, setHasSensor] = useState(false);
   const [muted, setMuted] = useState(false);
   const [stowed, setStowed] = useState(false);
 
-  const [weaponIndex, setWeaponIndex] = useState(0);
+  const initialWeaponIdx = Math.max(
+    0,
+    WEAPON_LIST.findIndex((w) => w.id === session.weaponId),
+  );
+  const [weaponIndex, setWeaponIndex] = useState(initialWeaponIdx);
   const weapon = WEAPON_LIST[weaponIndex];
   const [fireMode, setFireMode] = useState<FireMode>(weapon.fireMode);
   const [ammoByWeapon, setAmmoByWeapon] = useState<Record<WeaponId, number>>(() => ({
@@ -55,6 +177,11 @@ export function FpsHud() {
     marksman_308: 8,
   }));
   const ammo = ammoByWeapon[weapon.id];
+
+  const [hp, setHp] = useState(100);
+  const [alive, setAlive] = useState(true);
+  const [respawnSec, setRespawnSec] = useState(0);
+  const [damageFlashSeq, setDamageFlashSeq] = useState(0);
 
   const [isReloading, setIsReloading] = useState(false);
   const [reloadProgress, setReloadProgress] = useState(0);
@@ -71,18 +198,28 @@ export function FpsHud() {
   const [pitchDeg, setPitchDeg] = useState(0);
   const yawDeg = applyYawCalibration(rawYawDeg, yawOffsetDeg);
 
+  const stateRef = useRef({ yawDeg, pitchDeg, inCover, hp, alive, weaponId: weapon.id });
+  useEffect(() => {
+    stateRef.current = { yawDeg, pitchDeg, inCover, hp, alive, weaponId: weapon.id };
+  }, [yawDeg, pitchDeg, inCover, hp, alive, weapon.id]);
+
   const [targets, setTargets] = useState<TargetState[]>(INITIAL_TARGETS);
+  const [peerPlayers, setPeerPlayers] = useState<RoomPlayerRecord[]>(session.players ?? []);
   const [score, setScore] = useState(0);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const sectorMap = useMemo(
+    () => assignSectorBearings(peerPlayers, session.userId),
+    [peerPlayers, session.userId],
+  );
 
   const showBanner = useCallback((msg: string) => {
     setStatusBanner(msg);
     window.setTimeout(() => {
       setStatusBanner((prev) => (prev === msg ? null : prev));
-    }, 1400);
+    }, 1500);
   }, []);
 
-  // Keep ammo/fireMode synced on weapon switch
   useEffect(() => {
     setFireMode(weapon.fireMode);
   }, [weapon]);
@@ -123,7 +260,7 @@ export function FpsHud() {
           wakeLock = await navigator.wakeLock.request('screen');
         }
       } catch {
-        // Unsupported or blocked
+        // Unsupported
       }
     };
 
@@ -131,9 +268,7 @@ export function FpsHud() {
     void requestWakeLock();
 
     const onVisibility = () => {
-      if (document.visibilityState === 'visible') {
-        void requestWakeLock();
-      }
+      if (document.visibilityState === 'visible') void requestWakeLock();
     };
     document.addEventListener('visibilitychange', onVisibility);
 
@@ -155,14 +290,10 @@ export function FpsHud() {
       setPitchDeg(next.pitchDeg);
     };
 
-    const eventName = 'ondeviceorientationabsolute' in window
-      ? 'deviceorientationabsolute'
-      : 'deviceorientation';
-
+    const eventName =
+      'ondeviceorientationabsolute' in window ? 'deviceorientationabsolute' : 'deviceorientation';
     window.addEventListener(eventName, handleOrientation as EventListener, true);
-    return () => {
-      window.removeEventListener(eventName, handleOrientation as EventListener, true);
-    };
+    return () => window.removeEventListener(eventName, handleOrientation as EventListener, true);
   }, []);
 
   // Auto-duck cover gesture when phone pitches <= -40 deg for >250ms
@@ -175,15 +306,103 @@ export function FpsHud() {
     return undefined;
   }, [pitchDeg]);
 
-  // Periodically toggle COVER-R target in/out of cover so user can test blocking
+  // Solo mode: toggle COVER-R target in/out of cover
   useEffect(() => {
+    if (isMultiplayer) return;
     const interval = window.setInterval(() => {
       setTargets((prev) =>
         prev.map((t) => (t.id === 't3' && t.alive ? { ...t, inCover: !t.inCover } : t)),
       );
     }, 3500);
     return () => window.clearInterval(interval);
-  }, []);
+  }, [isMultiplayer]);
+
+  // Respawn countdown timer
+  useEffect(() => {
+    if (alive || respawnSec <= 0) return;
+    const t = window.setTimeout(() => {
+      const next = respawnSec - 1;
+      setRespawnSec(next);
+      if (next === 0) {
+        setHp(100);
+        setAlive(true);
+        showBanner('RESPAWNED');
+        convexActionsRef.current?.respawn();
+      }
+    }, 1000);
+    return () => window.clearTimeout(t);
+  }, [alive, respawnSec, showBanner]);
+
+  const handleConvexEvent = useCallback(
+    (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => {
+      if (ev.type === 'fire' && ev.actorId !== session.userId && ev.weaponId && ev.shotId) {
+        const self = stateRef.current;
+        if (!self.alive) return;
+        const shooterWeapon = WEAPON_MAP[ev.weaponId];
+        if (!shooterWeapon) return;
+
+        const result = evaluateShot(
+          ev.yawDeg ?? 0,
+          ev.pitchDeg ?? 0,
+          {
+            id: session.userId,
+            label: session.callsign,
+            bearingDeg: normalize360((sectorMap[ev.actorId] ?? 0) + 180),
+            pitchDeg: self.pitchDeg,
+            hp: self.hp,
+            maxHp: 100,
+            inCover: self.inCover,
+            alive: self.alive,
+          },
+          shooterWeapon,
+        );
+
+        if (result.blocked) {
+          soundEngine.playBlocked();
+          recordHit({
+            shotId: ev.shotId,
+            shooterId: ev.actorId,
+            targetId: session.userId,
+            blocked: true,
+            damage: 0,
+            nextHp: self.hp,
+            isKill: false,
+          });
+        } else if (result.hit) {
+          const nextHp = Math.max(0, self.hp - result.damage);
+          const isKill = nextHp === 0;
+          setHp(nextHp);
+          setDamageFlashSeq((s) => s + 1);
+          triggerHaptics(isKill ? [100, 40, 120] : [55]);
+          if (isKill) {
+            setAlive(false);
+            setRespawnSec(10);
+            showBanner('ELIMINATED — RESPAWN IN 10s');
+          }
+          recordHit({
+            shotId: ev.shotId,
+            shooterId: ev.actorId,
+            targetId: session.userId,
+            blocked: false,
+            damage: result.damage,
+            nextHp,
+            isKill,
+            zone: result.zone === 'center' ? 'center' : 'body',
+          });
+        }
+      } else if (ev.type === 'hit_confirm' && ev.actorId === session.userId) {
+        const zone = ev.zone === 'center' ? 'center' : 'body';
+        soundEngine.playHitmarker(zone === 'center');
+        setHitFeedback({ id: ev.createdAt, kind: zone, damage: ev.damage ?? 0 });
+        setScore((s) => s + (ev.damage ?? 0));
+        if (ev.isKill) showBanner('ELIMINATION!');
+      } else if (ev.type === 'hit_blocked' && ev.actorId === session.userId) {
+        soundEngine.playBlocked();
+        setHitFeedback({ id: ev.createdAt, kind: 'blocked', damage: 0 });
+      }
+    },
+    [sectorMap, session.callsign, session.userId, showBanner],
+  );
 
   // Reload progress animation
   useEffect(() => {
@@ -196,9 +415,7 @@ export function FpsHud() {
     const tick = (now: number) => {
       const pct = Math.min(1, (now - start) / weapon.reloadMs);
       setReloadProgress(pct);
-      if (pct < 1) {
-        raf = requestAnimationFrame(tick);
-      }
+      if (pct < 1) raf = requestAnimationFrame(tick);
     };
     raf = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(raf);
@@ -211,10 +428,13 @@ export function FpsHud() {
     }
   }, []);
 
-  useEffect(() => () => {
-    stopAutoFire();
-    if (reloadTimerRef.current !== null) window.clearTimeout(reloadTimerRef.current);
-  }, [stopAutoFire]);
+  useEffect(
+    () => () => {
+      stopAutoFire();
+      if (reloadTimerRef.current !== null) window.clearTimeout(reloadTimerRef.current);
+    },
+    [stopAutoFire],
+  );
 
   const handleCalibrate = () => {
     setYawOffsetDeg(rawYawDeg);
@@ -223,7 +443,7 @@ export function FpsHud() {
   };
 
   const handleReload = useCallback(() => {
-    if (isReloading || stowed || ammo >= weapon.magSize) return;
+    if (isReloading || stowed || !alive || ammo >= weapon.magSize) return;
     stopAutoFire();
     setIsReloading(true);
     soundEngine.playReloadStart();
@@ -235,10 +455,10 @@ export function FpsHud() {
       soundEngine.playReloadComplete();
       triggerHaptics([30]);
     }, weapon.reloadMs);
-  }, [ammo, isReloading, stowed, stopAutoFire, weapon.id, weapon.magSize, weapon.reloadMs]);
+  }, [alive, ammo, isReloading, stowed, stopAutoFire, weapon]);
 
   const fireOnce = useCallback(() => {
-    if (stowed || inCover || isReloading) return;
+    if (stowed || inCover || isReloading || !alive) return;
     const cooldownMs = 60000 / weapon.rpm;
     const now = performance.now();
     if (now - lastShotAtRef.current < cooldownMs) return;
@@ -257,52 +477,62 @@ export function FpsHud() {
       setShotSeq((s) => s + 1);
       setShakeSeq((s) => s + 1);
 
-      // Evaluate shot against all solo calibration targets using pure sensor math
-      setTargets((currentTargets) => {
-        let bestTargetIndex = -1;
-        let bestError = Infinity;
-        let bestEval: ReturnType<typeof evaluateShot> | null = null;
-
-        currentTargets.forEach((t, idx) => {
-          const res = evaluateShot(yawDeg, pitchDeg, t, weapon);
-          if ((res.hit || res.blocked) && res.angularErrorDeg < bestError) {
-            bestError = res.angularErrorDeg;
-            bestTargetIndex = idx;
-            bestEval = res;
-          }
+      if (isMultiplayer) {
+        convexActionsRef.current?.fireShot({
+          shotId: createShotId(session.userId),
+          weaponId: weapon.id,
+          yawDeg,
+          pitchDeg,
         });
+      } else {
+        setTargets((currentTargets) => {
+          let bestTargetIndex = -1;
+          let bestError = Infinity;
+          let bestEval: ReturnType<typeof evaluateShot> | null = null;
 
-        if (bestTargetIndex === -1 || !bestEval) return currentTargets;
-        const evalResult = bestEval as ReturnType<typeof evaluateShot>;
+          currentTargets.forEach((t, idx) => {
+            const res = evaluateShot(yawDeg, pitchDeg, t, weapon);
+            if ((res.hit || res.blocked) && res.angularErrorDeg < bestError) {
+              bestError = res.angularErrorDeg;
+              bestTargetIndex = idx;
+              bestEval = res;
+            }
+          });
 
-        if (evalResult.blocked) {
-          soundEngine.playBlocked();
-          setHitFeedback({ id: now, kind: 'blocked', damage: 0 });
-          return currentTargets;
-        }
+          if (bestTargetIndex === -1 || !bestEval) return currentTargets;
+          const evalResult = bestEval as ReturnType<typeof evaluateShot>;
 
-        const isCenter = evalResult.zone === 'center';
-        soundEngine.playHitmarker(isCenter);
-        setHitFeedback({ id: now, kind: isCenter ? 'center' : 'body', damage: evalResult.damage });
-        setScore((s) => s + evalResult.damage);
-
-        return currentTargets.map((t, idx) => {
-          if (idx !== bestTargetIndex) return t;
-          const nextHp = Math.max(0, t.hp - evalResult.damage);
-          if (nextHp === 0) {
-            window.setTimeout(() => {
-              setTargets((list) =>
-                list.map((item) => (item.id === t.id ? { ...item, hp: item.maxHp, alive: true, inCover: false } : item)),
-              );
-            }, 2500);
+          if (evalResult.blocked) {
+            soundEngine.playBlocked();
+            setHitFeedback({ id: now, kind: 'blocked', damage: 0 });
+            return currentTargets;
           }
-          return { ...t, hp: nextHp, alive: nextHp > 0 };
+
+          const isCenter = evalResult.zone === 'center';
+          soundEngine.playHitmarker(isCenter);
+          setHitFeedback({ id: now, kind: isCenter ? 'center' : 'body', damage: evalResult.damage });
+          setScore((s) => s + evalResult.damage);
+
+          return currentTargets.map((t, idx) => {
+            if (idx !== bestTargetIndex) return t;
+            const nextHp = Math.max(0, t.hp - evalResult.damage);
+            if (nextHp === 0) {
+              window.setTimeout(() => {
+                setTargets((list) =>
+                  list.map((item) =>
+                    item.id === t.id ? { ...item, hp: item.maxHp, alive: true, inCover: false } : item,
+                  ),
+                );
+              }, 2500);
+            }
+            return { ...t, hp: nextHp, alive: nextHp > 0 };
+          });
         });
-      });
+      }
 
       return { ...prev, [weapon.id]: current - 1 };
     });
-  }, [inCover, isReloading, pitchDeg, stowed, stopAutoFire, weapon, yawDeg]);
+  }, [alive, inCover, isMultiplayer, isReloading, pitchDeg, session.userId, stowed, stopAutoFire, weapon, yawDeg]);
 
   const handleFireDown = () => {
     soundEngine.unlock();
@@ -332,12 +562,10 @@ export function FpsHud() {
     showBanner('TARGETS RESET');
   };
 
-  // Desktop fallback drag-to-aim
   const onPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if (hasSensor || e.target !== e.currentTarget) return;
     dragStartRef.current = { x: e.clientX, y: e.clientY, yaw: rawYawDeg, pitch: pitchDeg };
   };
-
   const onPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (!dragStartRef.current) return;
     const dx = e.clientX - dragStartRef.current.x;
@@ -345,16 +573,48 @@ export function FpsHud() {
     setRawYawDeg(normalize360(dragStartRef.current.yaw - dx * 0.16));
     setPitchDeg(Math.max(-60, Math.min(60, dragStartRef.current.pitch + dy * 0.14)));
   };
-
   const onPointerUp = () => {
     dragStartRef.current = null;
   };
+
+  const displayedTargets: TargetState[] = isMultiplayer
+    ? peerPlayers
+        .filter((p) => p.userId !== session.userId)
+        .map((p) => ({
+          id: p.userId,
+          label: p.callsign,
+          bearingDeg: sectorMap[p.userId] ?? 0,
+          pitchDeg: p.pitchDeg,
+          hp: p.hp,
+          maxHp: 100,
+          inCover: p.isInCover,
+          alive: p.isAlive,
+        }))
+    : targets;
+
+  const aliveCount = isMultiplayer
+    ? peerPlayers.filter((p) => p.isAlive).length
+    : targets.filter((t) => t.alive).length;
 
   return (
     <div
       key={shakeSeq}
       className={`relative h-[100dvh] w-full overflow-hidden bg-[#090a0c] ${shakeSeq > 0 ? 'animate-hud-shake' : ''}`}
     >
+      {isMultiplayer && session.roomId && session.roomCode && (
+        <ConvexMatchSync
+          roomId={session.roomId}
+          roomCode={session.roomCode}
+          userId={session.userId}
+          stateRef={stateRef}
+          onPlayersUpdate={setPeerPlayers}
+          onEvent={handleConvexEvent}
+          onActionsReady={(actions) => {
+            convexActionsRef.current = actions;
+          }}
+        />
+      )}
+
       {/* Rear Camera Viewport */}
       <video
         ref={videoRef}
@@ -363,16 +623,13 @@ export function FpsHud() {
         autoPlay
         style={{ transform: `scale(${weapon.zoomScale})` }}
         className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-all duration-200 ${
-          stowed ? 'opacity-20 blur-sm' : 'opacity-100'
+          stowed || !alive ? 'opacity-20 blur-sm' : 'opacity-100'
         }`}
       />
 
-      {/* Fallback grid when camera unavailable */}
       {cameraError && (
-        <div
-          className="pointer-events-none absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.04)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.04)_1px,transparent_1px)] bg-[size:42px_42px]"
-        >
-          <div className="pointer-events-none flex h-full w-full items-center justify-center">
+        <div className="pointer-events-none absolute inset-0 bg-[linear-gradient(rgba(255,255,255,0.04)_1px,transparent_1px),linear-gradient(90deg,rgba(255,255,255,0.04)_1px,transparent_1px)] bg-[size:42px_42px]">
+          <div className="flex h-full w-full items-center justify-center">
             <span className="rounded-lg border border-neutral-800 bg-neutral-950/70 px-3 py-1.5 text-[11px] text-neutral-400">
               {cameraError}
             </span>
@@ -380,7 +637,7 @@ export function FpsHud() {
         </div>
       )}
 
-      {/* Pointer drag aim surface */}
+      {/* Drag aim surface */}
       <div
         onPointerDown={onPointerDown}
         onPointerMove={onPointerMove}
@@ -389,14 +646,21 @@ export function FpsHud() {
         className="absolute inset-0 z-10 cursor-crosshair"
       />
 
-      {/* Solo Calibration Targets (Angular projection from yaw/pitch) */}
-      {!stowed && (
+      {/* Incoming damage flash */}
+      {damageFlashSeq > 0 && (
+        <div
+          key={damageFlashSeq}
+          className="pointer-events-none fixed inset-0 z-20 animate-pulse border-[10px] border-red-500/70 bg-red-600/15"
+        />
+      )}
+
+      {/* Angular-projected Targets / Peers */}
+      {!stowed && alive && (
         <div className="pointer-events-none fixed inset-0 z-10 overflow-hidden">
-          {targets.map((t) => {
+          {displayedTargets.map((t) => {
             if (!t.alive) return null;
             const dYaw = shortestAngleDeg(yawDeg, t.bearingDeg);
             const dPitch = t.pitchDeg - pitchDeg;
-            // ~60 deg horizontal FOV, ~40 deg vertical FOV projection
             const xPct = 50 + (dYaw / 60) * 100;
             const yPct = 50 - (dPitch / 40) * 100;
             if (xPct < -12 || xPct > 112 || yPct < -12 || yPct > 112) return null;
@@ -408,7 +672,7 @@ export function FpsHud() {
                 className="absolute -translate-x-1/2 -translate-y-1/2 transition-transform duration-75"
               >
                 <div className="mb-1 flex items-center justify-center gap-1">
-                  <span className="rounded bg-black/70 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-white">
+                  <span className="rounded bg-black/75 px-1.5 py-0.5 text-[10px] font-bold tracking-wider text-white">
                     {t.label}
                   </span>
                   {t.inCover && (
@@ -439,8 +703,8 @@ export function FpsHud() {
         </div>
       )}
 
-      {/* Cover / Shield Vignette */}
-      {inCover && (
+      {/* Cover Vignette */}
+      {inCover && alive && (
         <div className="pointer-events-none fixed inset-0 z-20 border-[6px] border-sky-400/60 bg-sky-950/20">
           <div className="absolute left-1/2 top-16 -translate-x-1/2 rounded-full border border-sky-400/50 bg-sky-950/90 px-3 py-1 text-xs font-bold uppercase tracking-widest text-sky-300">
             <Shield className="mr-1 inline h-3.5 w-3.5" />
@@ -449,8 +713,8 @@ export function FpsHud() {
         </div>
       )}
 
-      {/* Realistic Center Reticle + Hitmarker */}
-      {!stowed && (
+      {/* Reticle + Hitmarker */}
+      {!stowed && alive && (
         <div className="pointer-events-none fixed left-1/2 top-1/2 z-30 -translate-x-1/2 -translate-y-1/2">
           <div
             style={{
@@ -467,10 +731,7 @@ export function FpsHud() {
           </div>
 
           {hitFeedback && (
-            <div
-              key={hitFeedback.id}
-              className="animate-hitmarker fixed left-1/2 top-1/2 flex flex-col items-center"
-            >
+            <div key={hitFeedback.id} className="animate-hitmarker fixed left-1/2 top-1/2 flex flex-col items-center">
               {hitFeedback.kind === 'blocked' ? (
                 <Shield className="h-8 w-8 text-sky-400 drop-shadow-[0_0_6px_rgba(56,189,248,0.9)]" />
               ) : (
@@ -492,6 +753,16 @@ export function FpsHud() {
         </div>
       )}
 
+      {/* Eliminated / Respawn Overlay */}
+      {!alive && (
+        <div className="fixed inset-0 z-35 flex items-center justify-center bg-red-950/55 backdrop-blur-xs">
+          <div className="rounded-2xl border border-red-500/50 bg-neutral-950/90 px-6 py-5 text-center">
+            <p className="text-lg font-black uppercase tracking-widest text-red-400">Eliminated</p>
+            <p className="mt-1 font-mono text-sm text-neutral-300">Respawning in {respawnSec}s…</p>
+          </div>
+        </div>
+      )}
+
       {/* Status Banner */}
       {statusBanner && (
         <div className="pointer-events-none fixed left-1/2 top-14 z-40 -translate-x-1/2 rounded-full border border-amber-500/40 bg-neutral-950/90 px-3 py-1 text-[11px] font-bold tracking-widest text-amber-400">
@@ -501,21 +772,20 @@ export function FpsHud() {
 
       {/* Top HUD Bar */}
       <div className="fixed inset-x-0 top-0 z-30 flex items-center justify-between gap-2 bg-gradient-to-b from-black/75 to-transparent px-3 py-2">
-        <div className="flex items-center gap-2">
-          <div className="flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-neutral-950/80 px-2.5 py-1 text-[11px] font-bold tracking-widest text-amber-400">
+        <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1 rounded-lg border border-amber-500/40 bg-neutral-950/80 px-2 py-1 text-[11px] font-bold tracking-widest text-amber-400">
             <Crosshair className="h-3.5 w-3.5" />
-            <span>CAMFIRE</span>
+            <span>{isMultiplayer && session.roomCode ? session.roomCode : 'SOLO'}</span>
           </div>
-          <div className="rounded-lg border border-neutral-800 bg-neutral-950/80 px-2.5 py-1 text-[11px] font-semibold text-neutral-200">
-            HP <span className="ml-1 text-emerald-400">100</span>
+          <div className="rounded-lg border border-neutral-800 bg-neutral-950/80 px-2 py-1 text-[11px] font-semibold text-neutral-200">
+            HP <span className={`ml-0.5 ${hp > 40 ? 'text-emerald-400' : 'text-red-400'}`}>{hp}</span>
           </div>
-          <div className="hidden rounded-lg border border-neutral-800 bg-neutral-950/80 px-2.5 py-1 text-[11px] font-semibold text-neutral-200 sm:block">
-            SCORE <span className="ml-1 text-amber-400">{score}</span>
+          <div className="hidden rounded-lg border border-neutral-800 bg-neutral-950/80 px-2 py-1 text-[11px] font-semibold text-neutral-200 sm:block">
+            {isMultiplayer ? `ALIVE ${aliveCount}` : `SCORE ${score}`}
           </div>
         </div>
 
-        {/* Live Sensor Readout */}
-        <div className="flex items-center gap-2 rounded-lg border border-neutral-800 bg-neutral-950/80 px-2.5 py-1 font-mono text-[11px] text-neutral-300">
+        <div className="flex items-center gap-1.5 rounded-lg border border-neutral-800 bg-neutral-950/80 px-2.5 py-1 font-mono text-[11px] text-neutral-300">
           <Compass className="h-3.5 w-3.5 text-lime-400" />
           <span>Y:{yawDeg.toFixed(0).padStart(3, '0')}°</span>
           <span>P:{pitchDeg >= 0 ? '+' : ''}{pitchDeg.toFixed(0)}°</span>
@@ -526,18 +796,20 @@ export function FpsHud() {
           <button
             type="button"
             onClick={handleCalibrate}
-            className="cursor-pointer rounded-lg border border-neutral-700 bg-neutral-950/85 px-2.5 py-1 text-[11px] font-bold text-neutral-200 active:scale-95"
+            className="cursor-pointer rounded-lg border border-neutral-700 bg-neutral-950/85 px-2 py-1 text-[11px] font-bold text-neutral-200 active:scale-95"
           >
             CAL
           </button>
-          <button
-            type="button"
-            onClick={resetTargets}
-            title="Reset targets"
-            className="cursor-pointer rounded-lg border border-neutral-700 bg-neutral-950/85 p-1.5 text-neutral-200 active:scale-95"
-          >
-            <RefreshCw className="h-3.5 w-3.5" />
-          </button>
+          {!isMultiplayer && (
+            <button
+              type="button"
+              onClick={resetTargets}
+              title="Reset targets"
+              className="cursor-pointer rounded-lg border border-neutral-700 bg-neutral-950/85 p-1.5 text-neutral-200 active:scale-95"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             type="button"
             onClick={toggleMute}
@@ -552,7 +824,7 @@ export function FpsHud() {
               stopAutoFire();
               setStowed((s) => !s);
             }}
-            className={`cursor-pointer rounded-lg border px-2.5 py-1 text-[11px] font-bold active:scale-95 ${
+            className={`cursor-pointer rounded-lg border px-2 py-1 text-[11px] font-bold active:scale-95 ${
               stowed
                 ? 'border-amber-400 bg-amber-500 text-neutral-950'
                 : 'border-neutral-700 bg-neutral-950/85 text-neutral-200'
@@ -560,6 +832,14 @@ export function FpsHud() {
           >
             <EyeOff className="mr-1 inline h-3 w-3" />
             {stowed ? 'RESUME' : 'STOW'}
+          </button>
+          <button
+            type="button"
+            onClick={onExitToLobby}
+            title="Back to Lobby"
+            className="cursor-pointer rounded-lg border border-neutral-700 bg-neutral-950/85 p-1.5 text-neutral-200 active:scale-95"
+          >
+            <LogOut className="h-3.5 w-3.5" />
           </button>
         </div>
       </div>
@@ -575,17 +855,12 @@ export function FpsHud() {
       )}
 
       {/* First-Person Realistic Weapon Overlay */}
-      {!stowed && (
-        <WeaponOverlay
-          weapon={weapon}
-          shotSeq={shotSeq}
-          isReloading={isReloading}
-          inCover={inCover}
-        />
+      {!stowed && alive && (
+        <WeaponOverlay weapon={weapon} shotSeq={shotSeq} isReloading={isReloading} inCover={inCover} />
       )}
 
-      {/* Left Thumb Cluster: Cover + Swap + Fire Mode */}
-      {!stowed && (
+      {/* Left Thumb Cluster */}
+      {!stowed && alive && (
         <div className="fixed bottom-4 left-4 z-30 flex flex-col gap-2">
           {weapon.allowModeToggle && (
             <button
@@ -602,7 +877,9 @@ export function FpsHud() {
             className="cursor-pointer rounded-xl border border-neutral-600 bg-neutral-950/85 px-3.5 py-2 text-left active:scale-95"
           >
             <div className="text-[10px] uppercase tracking-wider text-neutral-400">Swap</div>
-            <div className="text-xs font-bold text-white">{weapon.shortName} • {weapon.caliber}</div>
+            <div className="text-xs font-bold text-white">
+              {weapon.shortName} • {weapon.caliber}
+            </div>
           </button>
           <button
             type="button"
@@ -622,11 +899,11 @@ export function FpsHud() {
         </div>
       )}
 
-      {/* Right Thumb Cluster: Reload + Ammo + Fire */}
-      {!stowed && (
+      {/* Right Thumb Cluster */}
+      {!stowed && alive && (
         <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
           <div className="flex items-center gap-2">
-            <div className="rounded-xl border border-neutral-700 bg-neutral-950/85 px-3 py-1.5 font-mono text-right">
+            <div className="rounded-xl border border-neutral-700 bg-neutral-950/85 px-3 py-1.5 text-right font-mono">
               <div className="text-lg font-black leading-none text-white">
                 {ammo}
                 <span className="text-xs font-normal text-neutral-400"> / {weapon.magSize}</span>
@@ -637,7 +914,7 @@ export function FpsHud() {
               type="button"
               onClick={handleReload}
               disabled={isReloading || ammo >= weapon.magSize}
-              className="relative cursor-pointer overflow-hidden rounded-xl border border-neutral-600 bg-neutral-950/85 px-3.5 py-2.5 text-xs font-bold uppercase tracking-wider text-neutral-200 disabled:opacity-50 active:scale-95"
+              className="relative cursor-pointer overflow-hidden rounded-xl border border-neutral-600 bg-neutral-950/85 px-3.5 py-2.5 text-xs font-bold uppercase tracking-wider text-neutral-200 active:scale-95 disabled:opacity-50"
             >
               {isReloading && (
                 <div
