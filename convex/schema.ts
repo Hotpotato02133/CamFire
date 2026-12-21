@@ -41,6 +41,7 @@ export default defineSchema({
       v.literal('kick'),
       v.literal('start'),
       v.literal('end'),
+      v.literal('recalibrate'),
     ),
     shotId: v.optional(v.string()),
     actorId: v.string(),

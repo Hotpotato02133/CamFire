@@ -26,4 +26,6 @@ export const roomsApi = {
   recordHit: anyApi.rooms.recordHit,
   respawnPlayer: anyApi.rooms.respawnPlayer,
   leaveRoom: anyApi.rooms.leaveRoom,
+  setPlayerCalibration: anyApi.rooms.setPlayerCalibration,
+  requestRecalibrate: anyApi.rooms.requestRecalibrate,
 };

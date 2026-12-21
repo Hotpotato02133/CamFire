@@ -28,6 +28,14 @@ export interface HitResult {
   angularErrorDeg: number;
 }
 
+export interface AimLockDiagnostics {
+  target: TargetState;
+  dYawDeg: number;
+  dPitchDeg: number;
+  angularErrorDeg: number;
+  status: 'center' | 'in_cone' | 'blocked' | 'out_of_cone';
+}
+
 const DEG_TO_RAD = Math.PI / 180;
 const RAD_TO_DEG = 180 / Math.PI;
 
@@ -37,6 +45,18 @@ export function normalize360(deg: number): number {
 
 export function shortestAngleDeg(a: number, b: number): number {
   return ((b - a + 540) % 360) - 180;
+}
+
+/**
+ * Wraparound-safe low-pass smoothing for indoor magnetometer jitter.
+ */
+export function smoothAngleDeg(prevDeg: number, nextDeg: number, alpha = 0.28): number {
+  const delta = shortestAngleDeg(prevDeg, nextDeg);
+  return normalize360(prevDeg + delta * alpha);
+}
+
+export function smoothLinear(prev: number, next: number, alpha = 0.28): number {
+  return prev + (next - prev) * alpha;
 }
 
 /**
@@ -67,10 +87,8 @@ export function orientationToYawPitch(
   const fy = -(cA * sB * cG + sA * sG);
   const fz = -(cB * cG);
 
-  // If the device is held near flat, fall back gently using screenAngle compensation
   void screenAngleDeg;
 
-  // Yaw in [0, 360): 0 = North/initial forward, increases clockwise
   const rawYawDeg = normalize360(Math.atan2(fx, fy) * RAD_TO_DEG);
   const pitchDeg = Math.max(-90, Math.min(90, Math.asin(Math.max(-1, Math.min(1, fz))) * RAD_TO_DEG));
 
@@ -124,4 +142,39 @@ export function evaluateShot(
     damage,
     angularErrorDeg,
   };
+}
+
+/**
+ * Finds the closest living target to the current crosshair vector for HUD lock cues.
+ */
+export function getClosestTargetLock(
+  shooterYawDeg: number,
+  shooterPitchDeg: number,
+  targets: TargetState[],
+  weapon: WeaponSpec,
+): AimLockDiagnostics | null {
+  let best: AimLockDiagnostics | null = null;
+
+  for (const target of targets) {
+    if (!target.alive) continue;
+    const dYawDeg = shortestAngleDeg(shooterYawDeg, target.bearingDeg);
+    const dPitchDeg = target.pitchDeg - shooterPitchDeg;
+    const angularErrorDeg = Math.hypot(dYawDeg, dPitchDeg);
+
+    if (!best || angularErrorDeg < best.angularErrorDeg) {
+      let status: AimLockDiagnostics['status'] = 'out_of_cone';
+      if (angularErrorDeg <= weapon.hitConeDeg) {
+        if (target.inCover) {
+          status = 'blocked';
+        } else if (angularErrorDeg <= weapon.hitConeDeg * 0.35) {
+          status = 'center';
+        } else {
+          status = 'in_cone';
+        }
+      }
+      best = { target, dYawDeg, dPitchDeg, angularErrorDeg, status };
+    }
+  }
+
+  return best;
 }

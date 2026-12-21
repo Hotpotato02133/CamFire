@@ -33,7 +33,16 @@ export interface RoomPlayerRecord {
 export interface MatchEventRecord {
   _id: string;
   roomId: string;
-  type: 'fire' | 'hit_confirm' | 'hit_blocked' | 'reload' | 'respawn' | 'kick' | 'start' | 'end';
+  type:
+    | 'fire'
+    | 'hit_confirm'
+    | 'hit_blocked'
+    | 'reload'
+    | 'respawn'
+    | 'kick'
+    | 'start'
+    | 'end'
+    | 'recalibrate';
   shotId?: string;
   actorId: string;
   targetId?: string;

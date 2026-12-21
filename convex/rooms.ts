@@ -340,3 +340,35 @@ export const leaveRoom = mutation({
     }
   },
 });
+
+export const setPlayerCalibration = mutation({
+  args: {
+    roomId: v.id('rooms'),
+    userId: v.string(),
+    yawOffsetDeg: v.number(),
+  },
+  handler: async (ctx, args) => {
+    const player = await ctx.db
+      .query('roomPlayers')
+      .withIndex('by_room_user', (q) => q.eq('roomId', args.roomId).eq('userId', args.userId))
+      .first();
+    if (!player) return;
+
+    await ctx.db.patch(player._id, {
+      yawOffsetDeg: args.yawOffsetDeg,
+      lastSeenAt: Date.now(),
+    });
+  },
+});
+
+export const requestRecalibrate = mutation({
+  args: { roomId: v.id('rooms'), actorId: v.string() },
+  handler: async (ctx, args) => {
+    await ctx.db.insert('matchEvents', {
+      roomId: args.roomId,
+      type: 'recalibrate',
+      actorId: args.actorId,
+      createdAt: Date.now(),
+    });
+  },
+});
