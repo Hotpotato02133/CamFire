@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
+import { ConvexError } from 'convex/values';
 import {
   Compass,
   Crosshair,
@@ -10,14 +11,19 @@ import {
   Volume2,
   VolumeX,
   RefreshCw,
+  Trophy,
+  X,
 } from 'lucide-react';
 import { WEAPON_LIST, WEAPON_MAP, type FireMode, type WeaponId } from '../lib/weapons';
 import {
   applyYawCalibration,
   evaluateShot,
+  getClosestTargetLock,
   normalize360,
   orientationToYawPitch,
   shortestAngleDeg,
+  smoothAngleDeg,
+  smoothLinear,
   type TargetState,
 } from '../lib/hitResolution';
 import { soundEngine, triggerHaptics } from '../lib/audio';
@@ -31,6 +37,7 @@ import {
   type RoomStateSnapshot,
 } from '../lib/multiplayer';
 import { WeaponOverlay } from './WeaponOverlay';
+import { CalibrationOverlay } from './CalibrationOverlay';
 
 const INITIAL_TARGETS: TargetState[] = [
   { id: 't1', label: 'CENTER', bearingDeg: 0, pitchDeg: 0, hp: 100, maxHp: 100, inCover: false, alive: true },
@@ -44,6 +51,12 @@ interface HitFeedback {
   damage: number;
 }
 
+interface FeedEntry {
+  id: string;
+  text: string;
+  tone: 'hit' | 'block' | 'kill' | 'info';
+}
+
 interface ConvexSyncActions {
   fireShot: (args: {
     shotId: string;
@@ -52,6 +65,8 @@ interface ConvexSyncActions {
     pitchDeg: number;
   }) => void;
   respawn: () => void;
+  saveCalibration: (yawOffsetDeg: number) => void;
+  requestRecalibrate: () => Promise<void>;
 }
 
 interface ConvexMatchSyncProps {
@@ -67,7 +82,8 @@ interface ConvexMatchSyncProps {
     weaponId: WeaponId;
   }>;
   onPlayersUpdate: (players: RoomPlayerRecord[]) => void;
-  onEvent: (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => void;
+  onHostUpdate: (hostId: string) => void;
+  onEvent:(ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => void;
   onActionsReady: (actions: ConvexSyncActions | null) => void;
 }
 
@@ -77,6 +93,7 @@ function ConvexMatchSync({
   userId,
   stateRef,
   onPlayersUpdate,
+  onHostUpdate,
   onEvent,
   onActionsReady,
 }: ConvexMatchSyncProps) {
@@ -88,36 +105,57 @@ function ConvexMatchSync({
   const fireShot = useMutation(roomsApi.fireShot);
   const recordHit = useMutation(roomsApi.recordHit);
   const respawnPlayer = useMutation(roomsApi.respawnPlayer);
+  const setPlayerCalibration = useMutation(roomsApi.setPlayerCalibration);
+  const requestRecalibrate = useMutation(roomsApi.requestRecalibrate);
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const initialSnapshotSeenRef = useRef(false);
 
   useEffect(() => {
     onActionsReady({
       fireShot: (args) => {
-        void fireShot({
-          roomId,
-          actorId: userId,
-          ...args,
-        });
+        void fireShot({ roomId, actorId: userId, ...args });
       },
       respawn: () => {
         void respawnPlayer({ roomId, userId });
       },
+      saveCalibration: (yawOffsetDeg) => {
+        void setPlayerCalibration({ roomId, userId, yawOffsetDeg });
+      },
+      requestRecalibrate: async () => {
+        await requestRecalibrate({ roomId, actorId: userId });
+      },
     });
     return () => onActionsReady(null);
-  }, [fireShot, onActionsReady, respawnPlayer, roomId, userId]);
+  }, [
+    fireShot,
+    onActionsReady,
+    requestRecalibrate,
+    respawnPlayer,
+    roomId,
+    setPlayerCalibration,
+    userId,
+  ]);
 
   useEffect(() => {
     if (!snapshot) return;
     onPlayersUpdate(snapshot.players);
+    onHostUpdate(snapshot.room.hostId);
+    const isFirstSnapshot = !initialSnapshotSeenRef.current;
+    initialSnapshotSeenRef.current = true;
     snapshot.events.forEach((ev) => {
       if (seenIdsRef.current.has(ev._id)) return;
       seenIdsRef.current.add(ev._id);
-      if (seenIdsRef.current.size > 300) seenIdsRef.current.clear();
+      // Recalibrate requests already in the room history when we joined are stale.
+      if (isFirstSnapshot && ev.type === 'recalibrate') return;
       onEvent(ev, (args) => {
         void recordHit({ roomId, ...args });
       });
     });
-  }, [onEvent, onPlayersUpdate, recordHit, roomId, snapshot]);
+    // Keep memory bounded without forgetting events still in the snapshot window.
+    if (seenIdsRef.current.size > 300) {
+      seenIdsRef.current = new Set(snapshot.events.map((ev) => ev._id));
+    }
+  }, [onEvent, onHostUpdate, onPlayersUpdate, recordHit, roomId, snapshot]);
 
   // 1 Hz state sync to Convex
   useEffect(() => {
@@ -157,11 +195,16 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   const lastShotAtRef = useRef(0);
   const dragStartRef = useRef<{ x: number; y: number; yaw: number; pitch: number } | null>(null);
   const convexActionsRef = useRef<ConvexSyncActions | null>(null);
+  const smoothedYawRef = useRef(0);
+  const smoothedPitchRef = useRef(0);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [hasSensor, setHasSensor] = useState(false);
   const [muted, setMuted] = useState(false);
   const [stowed, setStowed] = useState(false);
+  const [showCalModal, setShowCalModal] = useState(isMultiplayer);
+  const [showScoreboard, setShowScoreboard] = useState(false);
+  const [feed, setFeed] = useState<FeedEntry[]>([]);
 
   const initialWeaponIdx = Math.max(
     0,
@@ -205,8 +248,18 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
   const [targets, setTargets] = useState<TargetState[]>(INITIAL_TARGETS);
   const [peerPlayers, setPeerPlayers] = useState<RoomPlayerRecord[]>(session.players ?? []);
+  const [roomHostId, setRoomHostId] = useState<string | null>(null);
+  const isHost = isMultiplayer && roomHostId === session.userId;
   const [score, setScore] = useState(0);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
+
+  const pushFeed = useCallback((text: string, tone: FeedEntry['tone']) => {
+    const id = `${Date.now()}-${Math.random()}`;
+    setFeed((prev) => [{ id, text, tone }, ...prev].slice(0, 3));
+    window.setTimeout(() => {
+      setFeed((prev) => prev.filter((item) => item.id !== id));
+    }, 3200);
+  }, []);
 
   const sectorMap = useMemo(
     () => assignSectorBearings(peerPlayers, session.userId),
@@ -279,15 +332,19 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     };
   }, []);
 
-  // Orientation sensor listener (gimbal-lock-free rotation matrix)
+  // Orientation sensor listener with low-pass jitter smoothing
   useEffect(() => {
     const handleOrientation = (e: DeviceOrientationEvent) => {
       if (e.alpha == null || e.beta == null || e.gamma == null) return;
       const angle = screen.orientation?.angle ?? 0;
       const next = orientationToYawPitch(e.alpha, e.beta, e.gamma, angle);
+      const nextYaw = smoothAngleDeg(smoothedYawRef.current, next.rawYawDeg, 0.3);
+      const nextPitch = smoothLinear(smoothedPitchRef.current, next.pitchDeg, 0.3);
+      smoothedYawRef.current = nextYaw;
+      smoothedPitchRef.current = nextPitch;
       setHasSensor(true);
-      setRawYawDeg(next.rawYawDeg);
-      setPitchDeg(next.pitchDeg);
+      setRawYawDeg(nextYaw);
+      setPitchDeg(nextPitch);
     };
 
     const eventName =
@@ -335,6 +392,12 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
   const handleConvexEvent = useCallback(
     (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => {
+      if (ev.type === 'recalibrate') {
+        setShowCalModal(true);
+        pushFeed('Room recalibration requested', 'info');
+        return;
+      }
+
       if (ev.type === 'fire' && ev.actorId !== session.userId && ev.weaponId && ev.shotId) {
         const self = stateRef.current;
         if (!self.alive) return;
@@ -359,6 +422,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
         if (result.blocked) {
           soundEngine.playBlocked();
+          pushFeed('Incoming shot blocked by cover', 'block');
           recordHit({
             shotId: ev.shotId,
             shooterId: ev.actorId,
@@ -374,6 +438,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           setHp(nextHp);
           setDamageFlashSeq((s) => s + 1);
           triggerHaptics(isKill ? [100, 40, 120] : [55]);
+          pushFeed(`Hit for -${result.damage} HP`, isKill ? 'kill' : 'hit');
           if (isKill) {
             setAlive(false);
             setRespawnSec(10);
@@ -395,13 +460,18 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         soundEngine.playHitmarker(zone === 'center');
         setHitFeedback({ id: ev.createdAt, kind: zone, damage: ev.damage ?? 0 });
         setScore((s) => s + (ev.damage ?? 0));
+        pushFeed(
+          ev.isKill ? `Eliminated target (+${ev.damage})` : `${zone.toUpperCase()} hit -${ev.damage}`,
+          ev.isKill ? 'kill' : 'hit',
+        );
         if (ev.isKill) showBanner('ELIMINATION!');
       } else if (ev.type === 'hit_blocked' && ev.actorId === session.userId) {
         soundEngine.playBlocked();
         setHitFeedback({ id: ev.createdAt, kind: 'blocked', damage: 0 });
+        pushFeed('Shot blocked — target in cover', 'block');
       }
     },
-    [sectorMap, session.callsign, session.userId, showBanner],
+    [pushFeed, sectorMap, session.callsign, session.userId, showBanner],
   );
 
   // Reload progress animation
@@ -436,9 +506,12 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     [stopAutoFire],
   );
 
-  const handleCalibrate = () => {
+  const lockForwardCalibration = () => {
     setYawOffsetDeg(rawYawDeg);
     setPitchDeg(0);
+    smoothedPitchRef.current = 0;
+    setShowCalModal(false);
+    convexActionsRef.current?.saveCalibration(rawYawDeg);
     showBanner('YAW ZEROED TO FORWARD');
   };
 
@@ -458,7 +531,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   }, [alive, ammo, isReloading, stowed, stopAutoFire, weapon]);
 
   const fireOnce = useCallback(() => {
-    if (stowed || inCover || isReloading || !alive) return;
+    if (stowed || inCover || isReloading || !alive || showCalModal) return;
     const cooldownMs = 60000 / weapon.rpm;
     const now = performance.now();
     if (now - lastShotAtRef.current < cooldownMs) return;
@@ -501,10 +574,12 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
           if (bestTargetIndex === -1 || !bestEval) return currentTargets;
           const evalResult = bestEval as ReturnType<typeof evaluateShot>;
+          const hitTarget = currentTargets[bestTargetIndex];
 
           if (evalResult.blocked) {
             soundEngine.playBlocked();
             setHitFeedback({ id: now, kind: 'blocked', damage: 0 });
+            pushFeed(`${hitTarget.label} blocked shot`, 'block');
             return currentTargets;
           }
 
@@ -512,6 +587,10 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           soundEngine.playHitmarker(isCenter);
           setHitFeedback({ id: now, kind: isCenter ? 'center' : 'body', damage: evalResult.damage });
           setScore((s) => s + evalResult.damage);
+          pushFeed(
+            `${hitTarget.label} ${isCenter ? 'CENTER' : 'BODY'} -${evalResult.damage}`,
+            isCenter ? 'kill' : 'hit',
+          );
 
           return currentTargets.map((t, idx) => {
             if (idx !== bestTargetIndex) return t;
@@ -532,7 +611,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
       return { ...prev, [weapon.id]: current - 1 };
     });
-  }, [alive, inCover, isMultiplayer, isReloading, pitchDeg, session.userId, stowed, stopAutoFire, weapon, yawDeg]);
+  }, [alive, inCover, isMultiplayer, isReloading, pitchDeg, pushFeed, session.userId, showCalModal, stowed, stopAutoFire, weapon, yawDeg]);
 
   const handleFireDown = () => {
     soundEngine.unlock();
@@ -592,9 +671,26 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         }))
     : targets;
 
+  const lockDiag = useMemo(
+    () => getClosestTargetLock(yawDeg, pitchDeg, displayedTargets, weapon),
+    [displayedTargets, pitchDeg, weapon, yawDeg],
+  );
+
+  const reticleToneClass =
+    lockDiag?.status === 'center'
+      ? 'bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.9)]'
+      : lockDiag?.status === 'in_cone'
+        ? 'bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.9)]'
+        : lockDiag?.status === 'blocked'
+          ? 'bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.9)]'
+          : 'bg-white shadow-[0_0_3px_#000]';
+
   const aliveCount = isMultiplayer
     ? peerPlayers.filter((p) => p.isAlive).length
     : targets.filter((t) => t.alive).length;
+
+  // Approximate visual hit-cone diameter matching the 60-deg horizontal FOV projection
+  const coneDiameterPct = Math.min(36, Math.max(8, (weapon.hitConeDeg * 2) / 0.6));
 
   return (
     <div
@@ -608,6 +704,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           userId={session.userId}
           stateRef={stateRef}
           onPlayersUpdate={setPeerPlayers}
+          onHostUpdate={setRoomHostId}
           onEvent={handleConvexEvent}
           onActionsReady={(actions) => {
             convexActionsRef.current = actions;
@@ -706,16 +803,50 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
       {/* Cover Vignette */}
       {inCover && alive && (
         <div className="pointer-events-none fixed inset-0 z-20 border-[6px] border-sky-400/60 bg-sky-950/20">
-          <div className="absolute left-1/2 top-16 -translate-x-1/2 rounded-full border border-sky-400/50 bg-sky-950/90 px-3 py-1 text-xs font-bold uppercase tracking-widest text-sky-300">
+          <div className="absolute left-1/2 top-24 -translate-x-1/2 rounded-full border border-sky-400/50 bg-sky-950/90 px-3 py-1 text-xs font-bold uppercase tracking-widest text-sky-300">
             <Shield className="mr-1 inline h-3.5 w-3.5" />
             In Cover — Damage Blocked
           </div>
         </div>
       )}
 
-      {/* Reticle + Hitmarker */}
+      {/* Tactical Compass Tape with Threat Blips */}
+      {!stowed && alive && (
+        <div className="pointer-events-none fixed left-1/2 top-12 z-25 h-6 w-[min(64vw,300px)] -translate-x-1/2 overflow-hidden rounded-full border border-neutral-800/90 bg-neutral-950/75">
+          <div className="absolute left-1/2 top-0 h-full w-[1px] -translate-x-1/2 bg-lime-400/80" />
+          {displayedTargets.map((t) => {
+            if (!t.alive) return null;
+            const dYaw = shortestAngleDeg(yawDeg, t.bearingDeg);
+            const clamped = Math.max(-85, Math.min(85, dYaw));
+            const leftPct = 50 + (clamped / 90) * 46;
+            return (
+              <div
+                key={`blip-${t.id}`}
+                style={{ left: `${leftPct}%` }}
+                className={`absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-black ${
+                  t.inCover ? 'bg-sky-400' : 'bg-amber-400'
+                }`}
+              />
+            );
+          })}
+          <span className="absolute left-2 top-1/2 -translate-y-1/2 font-mono text-[9px] text-neutral-500">
+            L
+          </span>
+          <span className="absolute right-2 top-1/2 -translate-y-1/2 font-mono text-[9px] text-neutral-500">
+            R
+          </span>
+        </div>
+      )}
+
+      {/* Reticle + Hit-Cone Ring + Hitmarker */}
       {!stowed && alive && (
         <div className="pointer-events-none fixed left-1/2 top-1/2 z-30 -translate-x-1/2 -translate-y-1/2">
+          {/* Subtle dashed ring showing weapon hit cone */}
+          <div
+            style={{ width: `${coneDiameterPct}vmin`, height: `${coneDiameterPct}vmin` }}
+            className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed border-white/15 transition-all duration-200"
+          />
+
           <div
             style={{
               width: `${weapon.reticleSpreadPx * 2 + 10}px`,
@@ -724,11 +855,29 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
             className="relative flex items-center justify-center transition-all duration-150"
           >
             <div className="h-1.5 w-1.5 rounded-full bg-lime-400 shadow-[0_0_4px_#000,0_0_8px_rgba(163,230,53,0.9)]" />
-            <div className="absolute top-0 h-2.5 w-[2px] bg-white shadow-[0_0_3px_#000]" />
-            <div className="absolute bottom-0 h-2.5 w-[2px] bg-white shadow-[0_0_3px_#000]" />
-            <div className="absolute left-0 h-[2px] w-2.5 bg-white shadow-[0_0_3px_#000]" />
-            <div className="absolute right-0 h-[2px] w-2.5 bg-white shadow-[0_0_3px_#000]" />
+            <div className={`absolute top-0 h-2.5 w-[2px] ${reticleToneClass}`} />
+            <div className={`absolute bottom-0 h-2.5 w-[2px] ${reticleToneClass}`} />
+            <div className={`absolute left-0 h-[2px] w-2.5 ${reticleToneClass}`} />
+            <div className={`absolute right-0 h-[2px] w-2.5 ${reticleToneClass}`} />
           </div>
+
+          {lockDiag && lockDiag.status !== 'out_of_cone' && (
+            <div className="mt-2 text-center font-mono text-[9px] font-bold uppercase tracking-widest">
+              <span
+                className={
+                  lockDiag.status === 'center'
+                    ? 'rounded bg-red-950/80 px-1.5 py-0.5 text-red-400'
+                    : lockDiag.status === 'blocked'
+                      ? 'rounded bg-sky-950/80 px-1.5 py-0.5 text-sky-300'
+                      : 'rounded bg-amber-950/80 px-1.5 py-0.5 text-amber-300'
+                }
+              >
+                {lockDiag.status === 'blocked'
+                  ? 'BLOCKED'
+                  : `${lockDiag.status === 'center' ? 'LOCK' : 'IN CONE'} ${lockDiag.angularErrorDeg.toFixed(0)}°`}
+              </span>
+            </div>
+          )}
 
           {hitFeedback && (
             <div key={hitFeedback.id} className="animate-hitmarker fixed left-1/2 top-1/2 flex flex-col items-center">
@@ -753,6 +902,28 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         </div>
       )}
 
+      {/* Combat Feed */}
+      {feed.length > 0 && (
+        <div className="pointer-events-none fixed left-3 top-20 z-25 flex flex-col gap-1">
+          {feed.map((entry) => (
+            <div
+              key={entry.id}
+              className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold backdrop-blur-xs ${
+                entry.tone === 'kill'
+                  ? 'border-red-500/40 bg-red-950/75 text-red-200'
+                  : entry.tone === 'block'
+                    ? 'border-sky-500/40 bg-sky-950/75 text-sky-200'
+                    : entry.tone === 'hit'
+                      ? 'border-amber-500/40 bg-amber-950/75 text-amber-200'
+                      : 'border-neutral-700 bg-neutral-950/75 text-neutral-300'
+              }`}
+            >
+              {entry.text}
+            </div>
+          ))}
+        </div>
+      )}
+
       {/* Eliminated / Respawn Overlay */}
       {!alive && (
         <div className="fixed inset-0 z-35 flex items-center justify-center bg-red-950/55 backdrop-blur-xs">
@@ -765,7 +936,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
       {/* Status Banner */}
       {statusBanner && (
-        <div className="pointer-events-none fixed left-1/2 top-14 z-40 -translate-x-1/2 rounded-full border border-amber-500/40 bg-neutral-950/90 px-3 py-1 text-[11px] font-bold tracking-widest text-amber-400">
+        <div className="pointer-events-none fixed left-1/2 top-20 z-40 -translate-x-1/2 rounded-full border border-amber-500/40 bg-neutral-950/90 px-3 py-1 text-[11px] font-bold tracking-widest text-amber-400">
           {statusBanner}
         </div>
       )}
@@ -795,12 +966,21 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={handleCalibrate}
+            onClick={() => setShowCalModal(true)}
             className="cursor-pointer rounded-lg border border-neutral-700 bg-neutral-950/85 px-2 py-1 text-[11px] font-bold text-neutral-200 active:scale-95"
           >
             CAL
           </button>
-          {!isMultiplayer && (
+          {isMultiplayer ? (
+            <button
+              type="button"
+              onClick={() => setShowScoreboard((s) => !s)}
+              title="Scoreboard"
+              className="cursor-pointer rounded-lg border border-neutral-700 bg-neutral-950/85 p-1.5 text-neutral-200 active:scale-95"
+            >
+              <Trophy className="h-3.5 w-3.5 text-amber-400" />
+            </button>
+          ) : (
             <button
               type="button"
               onClick={resetTargets}
@@ -843,6 +1023,78 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           </button>
         </div>
       </div>
+
+      {/* Scoreboard Drawer (Multiplayer) */}
+      {showScoreboard && isMultiplayer && (
+        <div className="fixed inset-0 z-45 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-950/95 p-4 shadow-2xl">
+            <div className="mb-3 flex items-center justify-between">
+              <div className="flex items-center gap-2 text-sm font-black uppercase tracking-widest text-amber-400">
+                <Trophy className="h-4 w-4" />
+                <span>Room {session.roomCode} Scoreboard</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowScoreboard(false)}
+                className="cursor-pointer rounded-lg p-1 text-neutral-400 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-1.5 text-xs">
+              {peerPlayers
+                .slice()
+                .sort((a, b) => b.kills - a.kills || b.hp - a.hp)
+                .map((p) => (
+                  <div
+                    key={p.userId}
+                    className="flex items-center justify-between rounded-lg border border-neutral-800 bg-neutral-900/70 px-3 py-2"
+                  >
+                    <div className="flex items-center gap-2">
+                      <span className="font-bold text-white">{p.callsign}</span>
+                      {p.isInCover && <Shield className="h-3 w-3 text-sky-400" />}
+                      {!p.isAlive && <span className="text-[9px] text-red-400">KO</span>}
+                    </div>
+                    <div className="flex items-center gap-3 font-mono text-[11px]">
+                      <span className="text-emerald-400">HP {p.hp}</span>
+                      <span className="text-amber-300">K {p.kills}</span>
+                      <span className="text-neutral-400">D {p.deaths}</span>
+                    </div>
+                  </div>
+                ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Guided Calibration Modal */}
+      {showCalModal && (
+        <CalibrationOverlay
+          rawYawDeg={rawYawDeg}
+          pitchDeg={pitchDeg}
+          hasSensor={hasSensor}
+          isMultiplayer={isMultiplayer}
+          onLockForward={lockForwardCalibration}
+          onRequestRoomRecal={
+            isHost
+              ? () => {
+                  convexActionsRef.current
+                    ?.requestRecalibrate()
+                    .then(() => pushFeed('Recalibration sent to all players', 'info'))
+                    .catch((err: unknown) =>
+                      pushFeed(
+                        err instanceof ConvexError && typeof err.data === 'string'
+                          ? err.data
+                          : 'Recalibration request failed',
+                        'info',
+                      ),
+                    );
+                }
+              : undefined
+          }
+          onClose={() => setShowCalModal(false)}
+        />
+      )}
 
       {/* Stow Safety Overlay */}
       {stowed && (
@@ -933,7 +1185,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
             onPointerUp={stopAutoFire}
             onPointerLeave={stopAutoFire}
             onPointerCancel={stopAutoFire}
-            disabled={inCover || isReloading}
+            disabled={inCover || isReloading || showCalModal}
             className="flex h-20 w-24 cursor-pointer items-center justify-center rounded-2xl border-2 border-amber-400/80 bg-amber-500/90 text-sm font-black uppercase tracking-widest text-neutral-950 shadow-[0_0_24px_rgba(245,158,11,0.35)] transition active:scale-95 disabled:border-neutral-700 disabled:bg-neutral-900/80 disabled:text-neutral-500 disabled:shadow-none"
           >
             FIRE
