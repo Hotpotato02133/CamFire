@@ -30,6 +30,9 @@ jobs:
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # Default also installs the retired 'tools' package, which no longer exists
+          packages: 'platform-tools platforms;android-37'
 
       - name: Install dependencies
         run: npm ci
