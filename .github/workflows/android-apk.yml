@@ -98,6 +98,20 @@ jobs:
             echo "::warning title=No signing key secret::ANDROID_SIGNING_KEYSTORE_B64 is not set, so this APK gets a one-off key and cannot update a previously installed CamFire. Uninstall the old app first, or add the secret."
           fi
 
+      - name: Use Google's Maven Central mirror
+        run: |
+          # Maven Central rate-limits shared GitHub runners (HTTP 429). Put Google's official
+          # mirror of Maven Central first for every project and buildscript; Maven Central
+          # and google() stay as fallbacks.
+          mkdir -p ~/.gradle/init.d
+          cat > ~/.gradle/init.d/maven-mirror.gradle <<'GRADLE'
+          def centralMirror = 'https://maven-central.storage-download.googleapis.com/maven2/'
+          allprojects {
+              buildscript { repositories { maven { url = centralMirror } } }
+              repositories { maven { url = centralMirror } }
+          }
+          GRADLE
+
       - name: Build Debug APK
         working-directory: android
         env:
