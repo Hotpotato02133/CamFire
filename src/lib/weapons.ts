@@ -15,6 +15,8 @@ export interface WeaponSpec {
   fireMode: FireMode;
   allowModeToggle?: boolean;
   zoomScale: number;
+  /** Extra camera zoom while aiming down sights (Aim button). */
+  adsZoom: number;
   recoilY: number;
   recoilRot: number;
   hapticPattern: number[];
@@ -43,6 +45,7 @@ export const WEAPON_LIST: WeaponSpec[] = [
     hitConeDeg: 10,
     fireMode: 'semi',
     zoomScale: 1,
+    adsZoom: 1.2,
     recoilY: 18,
     recoilRot: -4.2,
     hapticPattern: [35],
@@ -70,6 +73,7 @@ export const WEAPON_LIST: WeaponSpec[] = [
     fireMode: 'auto',
     allowModeToggle: true,
     zoomScale: 1.15,
+    adsZoom: 1.5,
     recoilY: 13,
     recoilRot: -2.4,
     hapticPattern: [25],
@@ -96,6 +100,7 @@ export const WEAPON_LIST: WeaponSpec[] = [
     hitConeDeg: 18,
     fireMode: 'semi',
     zoomScale: 1,
+    adsZoom: 1.2,
     recoilY: 30,
     recoilRot: -6.5,
     hapticPattern: [70, 30, 50],
@@ -122,6 +127,7 @@ export const WEAPON_LIST: WeaponSpec[] = [
     hitConeDeg: 5,
     fireMode: 'semi',
     zoomScale: 2,
+    adsZoom: 1.75,
     recoilY: 24,
     recoilRot: -4.8,
     hapticPattern: [60, 20],

@@ -1,13 +1,7 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
-import {
-  Crosshair,
-  RotateCcw,
-  Settings,
-  Shield,
-  Repeat,
-} from 'lucide-react';
+import { Crosshair, Focus, Repeat, RotateCcw, Settings, Shield } from 'lucide-react';
 import { WEAPON_LIST, WEAPON_MAP, type FireMode, type WeaponId } from '../lib/weapons';
 import {
   applyYawCalibration,
@@ -30,9 +24,12 @@ import {
   type RoomPlayerRecord,
   type RoomStateSnapshot,
 } from '../lib/multiplayer';
-import { WeaponOverlay } from './WeaponOverlay';
+import { RoundButton } from './hud/RoundButton';
 import { CalibrationOverlay } from './CalibrationOverlay';
 import { MatchMenuModal } from './MatchMenuModal';
+
+// three.js is only fetched once a match starts, keeping the lobby bundle small
+const Weapon3D = lazy(() => import('./Weapon3D'));
 
 const INITIAL_TARGETS: TargetState[] = [
   { id: 't1', label: 'CENTER', bearingDeg: 0, pitchDeg: 0, hp: 100, maxHp: 100, inCover: false, alive: true },
@@ -195,6 +192,9 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   const convexActionsRef = useRef<ConvexSyncActions | null>(null);
   const smoothedYawRef = useRef(0);
   const smoothedPitchRef = useRef(0);
+  const streamRef = useRef<MediaStream | null>(null);
+  const restartCameraRef = useRef<(() => Promise<void>) | null>(null);
+  const lastCameraRestartRef = useRef(0);
 
   const [cameraError, setCameraError] = useState<string | null>(null);
   const [hasSensor, setHasSensor] = useState(false);
@@ -219,6 +219,10 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     marksman_308: 8,
   }));
   const ammo = ammoByWeapon[weapon.id];
+  const ammoRef = useRef(ammoByWeapon);
+  useEffect(() => {
+    ammoRef.current = ammoByWeapon;
+  }, [ammoByWeapon]);
 
   const [hp, setHp] = useState(100);
   const [alive, setAlive] = useState(true);
@@ -233,6 +237,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   const [manualCover, setManualCover] = useState(false);
   const [autoDuckCover, setAutoDuckCover] = useState(false);
   const inCover = manualCover || (autoDuckEnabled && autoDuckCover);
+  const [aiming, setAiming] = useState(false);
 
   const [rawYawDeg, setRawYawDeg] = useState(0);
   const [yawOffsetDeg, setYawOffsetDeg] = useState(0);
@@ -245,6 +250,10 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   }, [yawDeg, pitchDeg, inCover, hp, alive, weapon.id]);
 
   const [targets, setTargets] = useState<TargetState[]>(INITIAL_TARGETS);
+  const targetsRef = useRef(targets);
+  useEffect(() => {
+    targetsRef.current = targets;
+  }, [targets]);
   const [peerPlayers, setPeerPlayers] = useState<RoomPlayerRecord[]>(session.players ?? []);
   const [roomHostId, setRoomHostId] = useState<string | null>(null);
   const isHost = isMultiplayer && roomHostId === session.userId;
@@ -275,10 +284,42 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     setFireMode(weapon.fireMode);
   }, [weapon]);
 
+  // Aiming drops automatically while reloading, in cover, stowed or eliminated
+  const canAim = alive && !stowed && !inCover && !isReloading;
+  useEffect(() => {
+    if (!canAim) setAiming(false);
+  }, [canAim]);
+
+  /**
+   * Keeps the camera feed alive. On Android the first shot starts Web Audio output,
+   * which can pause the <video> or end the camera track; without recovery the
+   * viewport went black after pressing Fire. Resume a paused video, and re-open
+   * the camera if its track has ended (throttled to once every 2s).
+   */
+  const ensureCameraPlaying = useCallback(() => {
+    const video = videoRef.current;
+    const stream = streamRef.current;
+    if (!video || !stream) return;
+    const track = stream.getVideoTracks()[0];
+    if (!track || track.readyState === 'ended' || !stream.active) {
+      const now = performance.now();
+      if (now - lastCameraRestartRef.current > 2000) {
+        lastCameraRestartRef.current = now;
+        void restartCameraRef.current?.();
+      }
+      return;
+    }
+    if (video.srcObject !== stream) video.srcObject = stream;
+    if (video.paused || video.ended) void video.play().catch(() => {});
+  }, []);
+
   // Rear camera stream (720p @ 30fps cap) + Wake Lock. Never key-remounted!
   useEffect(() => {
-    let stream: MediaStream | null = null;
+    let disposed = false;
     let wakeLock: WakeLockSentinel | null = null;
+    const video = videoRef.current;
+
+    const onTrackEnded = () => ensureCameraPlaying();
 
     const startCamera = async () => {
       if (!navigator.mediaDevices?.getUserMedia) {
@@ -286,7 +327,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         return;
       }
       try {
-        stream = await navigator.mediaDevices.getUserMedia({
+        const stream = await navigator.mediaDevices.getUserMedia({
           video: {
             facingMode: { ideal: 'environment' },
             width: { ideal: 1280 },
@@ -295,6 +336,16 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           },
           audio: false,
         });
+        if (disposed) {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
+        streamRef.current?.getTracks().forEach((t) => {
+          t.removeEventListener('ended', onTrackEnded);
+          t.stop();
+        });
+        streamRef.current = stream;
+        stream.getVideoTracks().forEach((t) => t.addEventListener('ended', onTrackEnded));
         if (videoRef.current) {
           videoRef.current.srcObject = stream;
           await videoRef.current.play().catch(() => {});
@@ -304,6 +355,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         setCameraError('Camera permission denied — using tactical grid fallback.');
       }
     };
+    restartCameraRef.current = startCamera;
 
     const requestWakeLock = async () => {
       try {
@@ -321,19 +373,36 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     const onVisibility = () => {
       if (document.visibilityState === 'visible') {
         void requestWakeLock();
-        if (videoRef.current?.paused && videoRef.current.srcObject) {
-          void videoRef.current.play().catch(() => {});
-        }
+        ensureCameraPlaying();
       }
     };
     document.addEventListener('visibilitychange', onVisibility);
 
+    // Resume immediately if anything pauses or empties the feed, plus a slow watchdog
+    const onVideoInterrupted = () => {
+      if (document.visibilityState === 'visible') ensureCameraPlaying();
+    };
+    video?.addEventListener('pause', onVideoInterrupted);
+    video?.addEventListener('emptied', onVideoInterrupted);
+    video?.addEventListener('ended', onVideoInterrupted);
+    const watchdog = window.setInterval(onVideoInterrupted, 1500);
+
     return () => {
+      disposed = true;
+      restartCameraRef.current = null;
+      window.clearInterval(watchdog);
       document.removeEventListener('visibilitychange', onVisibility);
-      stream?.getTracks().forEach((t) => t.stop());
+      video?.removeEventListener('pause', onVideoInterrupted);
+      video?.removeEventListener('emptied', onVideoInterrupted);
+      video?.removeEventListener('ended', onVideoInterrupted);
+      streamRef.current?.getTracks().forEach((t) => {
+        t.removeEventListener('ended', onTrackEnded);
+        t.stop();
+      });
+      streamRef.current = null;
       void wakeLock?.release().catch(() => {});
     };
-  }, []);
+  }, [ensureCameraPlaying]);
 
   // Orientation sensor listener with low-pass jitter smoothing
   useEffect(() => {
@@ -533,93 +602,103 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     }, weapon.reloadMs);
   }, [alive, ammo, isReloading, stowed, stopAutoFire, weapon]);
 
+  /** Solo practice: resolve a shot against the local targets (no side effects inside setState). */
+  const resolveSoloShot = useCallback(
+    (now: number) => {
+      const currentTargets = targetsRef.current;
+      let bestTargetIndex = -1;
+      let bestError = Infinity;
+      let bestEval: ReturnType<typeof evaluateShot> | null = null;
+
+      currentTargets.forEach((t, idx) => {
+        const res = evaluateShot(yawDeg, pitchDeg, t, weapon);
+        if ((res.hit || res.blocked) && res.angularErrorDeg < bestError) {
+          bestError = res.angularErrorDeg;
+          bestTargetIndex = idx;
+          bestEval = res;
+        }
+      });
+
+      if (bestTargetIndex === -1 || !bestEval) return;
+      const evalResult = bestEval as ReturnType<typeof evaluateShot>;
+      const hitTarget = currentTargets[bestTargetIndex];
+
+      if (evalResult.blocked) {
+        soundEngine.playBlocked();
+        setHitFeedback({ id: now, kind: 'blocked', damage: 0 });
+        pushFeed(`${hitTarget.label} blocked shot`, 'block');
+        return;
+      }
+
+      const isCenter = evalResult.zone === 'center';
+      soundEngine.playHitmarker(isCenter);
+      setHitFeedback({ id: now, kind: isCenter ? 'center' : 'body', damage: evalResult.damage });
+      setScore((sc) => sc + evalResult.damage);
+      pushFeed(`${hitTarget.label} ${isCenter ? 'CENTER' : 'BODY'} -${evalResult.damage}`, isCenter ? 'kill' : 'hit');
+
+      const nextHp = Math.max(0, hitTarget.hp - evalResult.damage);
+      const next = currentTargets.map((t, idx) =>
+        idx === bestTargetIndex ? { ...t, hp: nextHp, alive: nextHp > 0 } : t,
+      );
+      targetsRef.current = next;
+      setTargets(next);
+
+      if (nextHp === 0) {
+        window.setTimeout(() => {
+          setTargets((list) =>
+            list.map((item) =>
+              item.id === hitTarget.id ? { ...item, hp: item.maxHp, alive: true, inCover: false } : item,
+            ),
+          );
+        }, 2500);
+      }
+    },
+    [pitchDeg, pushFeed, weapon, yawDeg],
+  );
+
   const fireOnce = useCallback(() => {
     if (stowed || inCover || isReloading || !alive || showCalModal || showMenuModal) return;
     const cooldownMs = 60000 / weapon.rpm;
     const now = performance.now();
     if (now - lastShotAtRef.current < cooldownMs) return;
+    lastShotAtRef.current = now;
 
-    setAmmoByWeapon((prev) => {
-      const current = prev[weapon.id];
-      if (current <= 0) {
-        soundEngine.playEmptyClick();
-        stopAutoFire();
-        return prev;
-      }
+    const current = ammoRef.current[weapon.id];
+    if (current <= 0) {
+      soundEngine.playEmptyClick();
+      stopAutoFire();
+      return;
+    }
 
-      lastShotAtRef.current = now;
-      soundEngine.playGunshot(weapon);
-      triggerHaptics(weapon.hapticPattern);
-      setShotSeq((s) => s + 1);
+    const nextAmmo = { ...ammoRef.current, [weapon.id]: current - 1 };
+    ammoRef.current = nextAmmo;
+    setAmmoByWeapon(nextAmmo);
 
-      if (isMultiplayer) {
-        convexActionsRef.current?.fireShot({
-          shotId: createShotId(session.userId),
-          weaponId: weapon.id,
-          yawDeg,
-          pitchDeg,
-        });
-      } else {
-        setTargets((currentTargets) => {
-          let bestTargetIndex = -1;
-          let bestError = Infinity;
-          let bestEval: ReturnType<typeof evaluateShot> | null = null;
+    soundEngine.playGunshot(weapon);
+    triggerHaptics(weapon.hapticPattern);
+    setShotSeq((n) => n + 1);
 
-          currentTargets.forEach((t, idx) => {
-            const res = evaluateShot(yawDeg, pitchDeg, t, weapon);
-            if ((res.hit || res.blocked) && res.angularErrorDeg < bestError) {
-              bestError = res.angularErrorDeg;
-              bestTargetIndex = idx;
-              bestEval = res;
-            }
-          });
+    if (isMultiplayer) {
+      convexActionsRef.current?.fireShot({
+        shotId: createShotId(session.userId),
+        weaponId: weapon.id,
+        yawDeg,
+        pitchDeg,
+      });
+    } else {
+      resolveSoloShot(now);
+    }
 
-          if (bestTargetIndex === -1 || !bestEval) return currentTargets;
-          const evalResult = bestEval as ReturnType<typeof evaluateShot>;
-          const hitTarget = currentTargets[bestTargetIndex];
-
-          if (evalResult.blocked) {
-            soundEngine.playBlocked();
-            setHitFeedback({ id: now, kind: 'blocked', damage: 0 });
-            pushFeed(`${hitTarget.label} blocked shot`, 'block');
-            return currentTargets;
-          }
-
-          const isCenter = evalResult.zone === 'center';
-          soundEngine.playHitmarker(isCenter);
-          setHitFeedback({ id: now, kind: isCenter ? 'center' : 'body', damage: evalResult.damage });
-          setScore((s) => s + evalResult.damage);
-          pushFeed(
-            `${hitTarget.label} ${isCenter ? 'CENTER' : 'BODY'} -${evalResult.damage}`,
-            isCenter ? 'kill' : 'hit',
-          );
-
-          return currentTargets.map((t, idx) => {
-            if (idx !== bestTargetIndex) return t;
-            const nextHp = Math.max(0, t.hp - evalResult.damage);
-            if (nextHp === 0) {
-              window.setTimeout(() => {
-                setTargets((list) =>
-                  list.map((item) =>
-                    item.id === t.id ? { ...item, hp: item.maxHp, alive: true, inCover: false } : item,
-                  ),
-                );
-              }, 2500);
-            }
-            return { ...t, hp: nextHp, alive: nextHp > 0 };
-          });
-        });
-      }
-
-      return { ...prev, [weapon.id]: current - 1 };
-    });
+    // Starting audio output can interrupt the camera on Android; make sure it keeps running
+    window.setTimeout(ensureCameraPlaying, 120);
   }, [
     alive,
+    ensureCameraPlaying,
     inCover,
     isMultiplayer,
     isReloading,
     pitchDeg,
-    pushFeed,
+    resolveSoloShot,
     session.userId,
     showCalModal,
     showMenuModal,
@@ -631,6 +710,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
   const handleFireDown = () => {
     soundEngine.unlock();
+    ensureCameraPlaying();
     fireOnce();
     if (fireMode === 'auto' && weapon.allowModeToggle) {
       stopAutoFire();
@@ -640,6 +720,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
   const handleSwapWeapon = () => {
     stopAutoFire();
+    setAiming(false);
     setIsReloading(false);
     if (reloadTimerRef.current !== null) window.clearTimeout(reloadTimerRef.current);
     setWeaponIndex((i) => (i + 1) % WEAPON_LIST.length);
@@ -706,7 +787,6 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     : targets.filter((t) => t.alive).length;
 
   const coneDiameterPct = Math.min(36, Math.max(8, (weapon.hitConeDeg * 2) / 0.6));
-  const reloadCircumference = 2 * Math.PI * 22;
 
   return (
     <div className="relative h-[100dvh] w-full overflow-hidden bg-[#090a0c]">
@@ -732,9 +812,9 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         muted
         autoPlay
         poster={TRANSPARENT_POSTER}
-        style={{ transform: `scale(${weapon.zoomScale})` }}
-        className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-[opacity,filter,transform] duration-200 ${
-          stowed || !alive ? 'opacity-20 blur-sm' : 'opacity-100'
+        style={{ transform: `scale(${weapon.zoomScale * (aiming ? weapon.adsZoom : 1)})` }}
+        className={`pointer-events-none absolute inset-0 h-full w-full object-cover transition-[opacity,transform] duration-200 ${
+          stowed || !alive ? 'opacity-25' : 'opacity-100'
         }`}
       />
 
@@ -827,7 +907,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
       {/* Minimalist Top HUD (safe-area aware, zero clutter) */}
       <div className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-start justify-between px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
         {/* Top-left: HP bar + Alive/Score */}
-        <div className="flex items-center gap-2 rounded-full border border-white/10 bg-black/45 px-3 py-1.5 backdrop-blur-md">
+        <div className="flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-3 py-1.5">
           <div className="h-2 w-16 overflow-hidden rounded-full bg-white/15">
             <div
               style={{ width: `${hp}%` }}
@@ -843,7 +923,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
         {/* Top-center: Sleek Compass Strip */}
         {!stowed && alive && (
-          <div className="relative h-6 w-[min(46vw,250px)] overflow-hidden rounded-full border border-white/10 bg-black/45 backdrop-blur-md">
+          <div className="relative h-6 w-[min(46vw,250px)] overflow-hidden rounded-full border border-white/10 bg-black/60">
             <div className="absolute left-1/2 top-0 h-full w-[1.5px] -translate-x-1/2 bg-lime-400/80" />
             <span className="absolute left-2 top-1/2 -translate-y-1/2 font-mono text-[9px] text-white/40">
               {yawDeg.toFixed(0)}°
@@ -871,7 +951,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           type="button"
           onClick={() => setShowMenuModal(true)}
           aria-label="Open match settings"
-          className="pointer-events-auto flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/20 bg-black/55 text-white backdrop-blur-md transition active:scale-90"
+          className="pointer-events-auto flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/20 bg-black/65 text-white transition active:scale-90"
         >
           <Settings className="h-4 w-4" />
         </button>
@@ -887,7 +967,9 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         >
           <div
             style={{ width: `${coneDiameterPct}vmin`, height: `${coneDiameterPct}vmin` }}
-            className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed border-white/15 transition-all duration-200"
+            className={`absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full border border-dashed border-white/15 transition-all duration-200 ${
+              aiming ? 'opacity-0' : 'opacity-100'
+            }`}
           />
 
           <div
@@ -895,7 +977,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
               width: `${weapon.reticleSpreadPx * 2 + 10}px`,
               height: `${weapon.reticleSpreadPx * 2 + 10}px`,
             }}
-            className="relative flex items-center justify-center transition-all duration-150"
+            className={`relative flex items-center justify-center transition-all duration-150 ${aiming ? 'scale-50 opacity-0' : 'opacity-100'}`}
           >
             <div className="h-1.5 w-1.5 rounded-full bg-lime-400 shadow-[0_0_4px_#000,0_0_8px_rgba(163,230,53,0.9)]" />
             <div className={`absolute top-0 h-2.5 w-[2px] ${reticleToneClass}`} />
@@ -949,7 +1031,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           {feed.map((entry) => (
             <div
               key={entry.id}
-              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold backdrop-blur-xs ${
+              className={`rounded-full border px-2.5 py-0.5 text-[10px] font-semibold ${
                 entry.tone === 'kill'
                   ? 'border-red-500/40 bg-red-950/75 text-red-200'
                   : entry.tone === 'block'
@@ -967,7 +1049,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
       {/* Eliminated / Respawn Overlay */}
       {!alive && (
-        <div className="fixed inset-0 z-35 flex items-center justify-center bg-red-950/55 backdrop-blur-xs">
+        <div className="fixed inset-0 z-35 flex items-center justify-center bg-red-950/55">
           <div className="rounded-2xl border border-red-500/50 bg-neutral-950/90 px-6 py-5 text-center">
             <p className="text-lg font-black uppercase tracking-widest text-red-400">Eliminated</p>
             <p className="mt-1 font-mono text-sm text-neutral-300">Respawning in {respawnSec}s…</p>
@@ -984,7 +1066,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
       {/* Stow Safety Overlay */}
       {stowed && (
-        <div className="fixed inset-0 z-25 flex items-center justify-center bg-black/55 backdrop-blur-xs">
+        <div className="fixed inset-0 z-25 flex items-center justify-center bg-black/65">
           <button
             type="button"
             onClick={() => setStowed(false)}
@@ -996,37 +1078,55 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         </div>
       )}
 
-      {/* First-Person 3D Perspective Weapon Overlay */}
-      {!stowed && alive && (
-        <WeaponOverlay weapon={weapon} shotSeq={shotSeq} isReloading={isReloading} inCover={inCover} />
+      {/* Marksman scope picture once fully aimed (the 3D rifle hands over to it) */}
+      {aiming && weapon.id === 'marksman_308' && alive && !stowed && (
+        <div className="pointer-events-none fixed inset-0 z-[21] bg-[radial-gradient(circle_at_center,transparent_0,transparent_37vmin,rgba(0,0,0,0.55)_37.4vmin,#000_39vmin)]">
+          <div className="absolute left-1/2 top-1/2 h-[74vmin] w-[74vmin] -translate-x-1/2 -translate-y-1/2 rounded-full border-[3px] border-black/80 shadow-[inset_0_0_40px_rgba(0,0,0,0.65)]">
+            <div className="absolute left-0 top-1/2 h-px w-full -translate-y-1/2 bg-black/85" />
+            <div className="absolute left-1/2 top-0 h-full w-px -translate-x-1/2 bg-black/85" />
+            <div className="absolute left-[12%] top-1/2 h-[3px] w-[30%] -translate-y-1/2 bg-black" />
+            <div className="absolute right-[12%] top-1/2 h-[3px] w-[30%] -translate-y-1/2 bg-black" />
+            <div className="absolute bottom-[12%] left-1/2 h-[30%] w-[3px] -translate-x-1/2 bg-black" />
+            <div className="absolute left-1/2 top-1/2 h-1.5 w-1.5 -translate-x-1/2 -translate-y-1/2 rounded-full bg-red-500 shadow-[0_0_6px_rgba(239,68,68,0.9)]" />
+          </div>
+        </div>
       )}
 
-      {/* Bottom-Left Thumb Cluster: PUBG/CS Mobile Round Cover + Weapon Swap */}
+      {/* First-person 3D weapon + gloved hands (WebGL layer over the camera) */}
+      <Suspense fallback={null}>
+        <Weapon3D
+          visible={!stowed && alive}
+          weapon={weapon}
+          shotSeq={shotSeq}
+          isReloading={isReloading}
+          aiming={aiming}
+          inCover={inCover}
+          yawDeg={yawDeg}
+          pitchDeg={pitchDeg}
+        />
+      </Suspense>
+
+      {/* Left thumb: Cover + weapon swap / fire mode */}
       {!stowed && alive && (
-        <div className="fixed bottom-5 left-5 z-30 flex items-end gap-3">
-          <button
-            type="button"
+        <div className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] left-[max(1.25rem,env(safe-area-inset-left))] z-30 flex items-end gap-3">
+          <RoundButton
+            tone="cover"
+            size="lg"
+            label="Cover"
+            icon={<Shield className="h-6 w-6" strokeWidth={2.25} />}
+            active={inCover}
             onPointerDown={() => setManualCover(true)}
             onPointerUp={() => setManualCover(false)}
             onPointerLeave={() => setManualCover(false)}
             onPointerCancel={() => setManualCover(false)}
-            aria-label="Hold Cover"
-            className={`flex h-16 w-16 cursor-pointer flex-col items-center justify-center rounded-full border-2 backdrop-blur-md transition active:scale-90 ${
-              inCover
-                ? 'border-sky-300 bg-sky-500/80 text-neutral-950 shadow-[0_0_20px_rgba(56,189,248,0.55)]'
-                : 'border-white/25 bg-black/45 text-sky-300'
-            }`}
-          >
-            <Shield className="h-6 w-6" />
-            <span className="mt-0.5 text-[8px] font-black uppercase tracking-wider">Cover</span>
-          </button>
+          />
 
-          <div className="flex flex-col gap-1.5 pb-1">
+          <div className="flex flex-col items-start gap-1.5 pb-1">
             {weapon.allowModeToggle && (
               <button
                 type="button"
                 onClick={() => setFireMode((m) => (m === 'auto' ? 'semi' : 'auto'))}
-                className="w-fit cursor-pointer rounded-full border border-white/20 bg-black/50 px-2.5 py-0.5 text-[9px] font-bold uppercase tracking-wider text-amber-400 backdrop-blur-md active:scale-95"
+                className="cursor-pointer rounded-full border border-white/15 bg-black/65 px-2.5 py-0.5 text-[9px] font-black uppercase tracking-[0.16em] text-amber-300 active:scale-95"
               >
                 {fireMode}
               </button>
@@ -1034,64 +1134,69 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
             <button
               type="button"
               onClick={handleSwapWeapon}
-              className="flex cursor-pointer items-center gap-2 rounded-full border border-white/20 bg-black/50 px-3 py-1.5 text-left backdrop-blur-md active:scale-95"
+              className="flex cursor-pointer items-center gap-2 rounded-full border border-white/15 bg-black/65 py-1.5 pl-2 pr-3 text-left active:scale-95"
             >
-              <Repeat className="h-3.5 w-3.5 text-amber-400" />
-              <span className="text-[11px] font-bold tracking-wider text-white">{weapon.shortName}</span>
+              <span className="flex h-6 w-6 items-center justify-center rounded-full bg-amber-400/15">
+                <Repeat className="h-3.5 w-3.5 text-amber-300" />
+              </span>
+              <span className="flex flex-col leading-none">
+                <span className="text-[11px] font-black tracking-wider text-white">{weapon.shortName}</span>
+                <span className="mt-0.5 text-[8px] font-semibold uppercase tracking-[0.14em] text-white/45">{weapon.caliber}</span>
+              </span>
             </button>
           </div>
         </div>
       )}
 
-      {/* Bottom-Right Thumb Cluster: PUBG/CS Mobile Round Fire + Reload + Ammo */}
+      {/* Right thumb: Fire (primary), Aim above it, Reload beside it, ammo readout */}
       {!stowed && alive && (
-        <div className="fixed bottom-5 right-5 z-30 flex items-end gap-3">
-          {/* Compact Ammo Pill */}
-          <div className="mb-1 rounded-full border border-white/15 bg-black/50 px-3 py-1 text-center font-mono backdrop-blur-md">
-            <span className="text-base font-black text-white">{ammo}</span>
-            <span className="text-[11px] text-white/50">/{weapon.magSize}</span>
+        <div className="fixed bottom-[max(1.25rem,env(safe-area-inset-bottom))] right-[max(1.25rem,env(safe-area-inset-right))] z-30 h-[176px] w-[190px]">
+          <div className="absolute bottom-[100px] right-[104px] flex items-baseline gap-0.5 rounded-full border border-white/10 bg-black/65 px-3 py-1 font-mono">
+            <span className={`text-lg font-black leading-none ${ammo === 0 ? 'text-red-400' : ammo <= Math.ceil(weapon.magSize / 4) ? 'text-amber-300' : 'text-white'}`}>
+              {ammo}
+            </span>
+            <span className="text-[11px] leading-none text-white/45">/{weapon.magSize}</span>
           </div>
 
-          {/* Round Reload Button with Circular Progress */}
-          <button
-            type="button"
-            onClick={handleReload}
-            disabled={isReloading || ammo >= weapon.magSize}
-            aria-label="Reload"
-            className="relative mb-2 flex h-13 w-13 cursor-pointer items-center justify-center rounded-full border border-white/25 bg-black/50 text-white backdrop-blur-md transition active:scale-90 disabled:opacity-45"
-          >
-            {isReloading && (
-              <svg className="pointer-events-none absolute inset-0 -rotate-90" viewBox="0 0 52 52">
-                <circle
-                  cx="26"
-                  cy="26"
-                  r="22"
-                  fill="none"
-                  stroke="rgba(245,158,11,0.9)"
-                  strokeWidth="3"
-                  strokeDasharray={reloadCircumference}
-                  strokeDashoffset={reloadCircumference * (1 - reloadProgress)}
-                />
-              </svg>
-            )}
-            <RotateCcw className={`h-5 w-5 ${isReloading ? 'animate-spin text-amber-400' : ''}`} />
-          </button>
+          <RoundButton
+            tone="aim"
+            size="md"
+            label="Aim"
+            className="absolute bottom-[100px] right-[15px]"
+            icon={<Focus className="h-5 w-5" strokeWidth={2.25} />}
+            active={aiming}
+            disabled={!canAim}
+            onClick={() => {
+              soundEngine.unlock();
+              setAiming((a) => !a);
+            }}
+          />
 
-          {/* PUBG / CS Mobile Style Round Fire Button */}
-          <button
-            type="button"
+          <RoundButton
+            tone="reload"
+            size="md"
+            label={isReloading ? `${Math.round(reloadProgress * 100)}%` : 'Reload'}
+            aria-label="Reload"
+            className="absolute bottom-[15px] right-[100px]"
+            icon={<RotateCcw className={`h-5 w-5 ${isReloading ? 'animate-spin text-amber-300' : ''}`} strokeWidth={2.25} />}
+            progress={isReloading ? reloadProgress : undefined}
+            attention={ammo === 0 && !isReloading}
+            disabled={isReloading || ammo >= weapon.magSize}
+            onClick={handleReload}
+          />
+
+          <RoundButton
+            tone="fire"
+            size="xl"
+            label="Fire"
+            className="absolute bottom-0 right-0"
+            icon={<Crosshair className="h-8 w-8" strokeWidth={2.25} />}
+            disabled={inCover || isReloading || showCalModal || showMenuModal}
             onPointerDown={handleFireDown}
             onPointerUp={stopAutoFire}
             onPointerLeave={stopAutoFire}
             onPointerCancel={stopAutoFire}
-            disabled={inCover || isReloading || showCalModal || showMenuModal}
-            aria-label="Fire"
-            className="flex h-20 w-20 cursor-pointer items-center justify-center rounded-full border-2 border-amber-400/80 bg-amber-500/30 text-amber-300 shadow-[0_0_24px_rgba(245,158,11,0.3)] backdrop-blur-md transition active:scale-90 active:bg-amber-500/65 disabled:border-white/15 disabled:bg-black/35 disabled:text-white/30 disabled:shadow-none"
-          >
-            <div className="flex h-14 w-14 items-center justify-center rounded-full border border-amber-300/60 bg-amber-500/35">
-              <Crosshair className="h-7 w-7 text-white drop-shadow" />
-            </div>
-          </button>
+          />
         </div>
       )}
 

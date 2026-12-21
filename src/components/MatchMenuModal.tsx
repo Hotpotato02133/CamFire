@@ -47,7 +47,7 @@ export function MatchMenuModal({
   const [tab, setTab] = useState<'settings' | 'scoreboard'>('settings');
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
       <div className="w-full max-w-md rounded-2xl border border-neutral-800 bg-neutral-950/95 p-4 shadow-2xl">
         {/* Header & Tabs */}
         <div className="mb-4 flex items-center justify-between">

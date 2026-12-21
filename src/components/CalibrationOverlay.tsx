@@ -22,7 +22,7 @@ export function CalibrationOverlay({
   const isLevel = Math.abs(pitchDeg) <= 15;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
       <div className="w-full max-w-md rounded-2xl border border-amber-500/40 bg-neutral-950/95 p-5 shadow-2xl">
         <div className="mb-3 flex items-center justify-between">
           <div className="flex items-center gap-2">

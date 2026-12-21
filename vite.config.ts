@@ -8,4 +8,8 @@ export default defineConfig({
     host: true,
     port: 5173,
   },
+  build: {
+    // three.js lives in its own lazily loaded chunk (Weapon3D) and is ~540 kB minified
+    chunkSizeWarningLimit: 600,
+  },
 });
