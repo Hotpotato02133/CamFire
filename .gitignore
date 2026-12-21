@@ -1,8 +1,26 @@
+# Dependencies & build outputs
 node_modules/
 dist/
+dist-ssr/
 *.tsbuildinfo
+*.local
+
+# Environment secrets
 .env
 .env.local
 .env.*.local
+
+# Android build artifacts & signing keys
+android/app/build/
+android/build/
+android/.gradle/
+android/local.properties
+*.jks
+*.keystore
+*.apk
+*.aab
+
+# Logs & OS junk
 *.log
 .DS_Store
+Thumbs.db
