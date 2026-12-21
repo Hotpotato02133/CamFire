@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
+import { ConvexError } from 'convex/values';
 import {
   Compass,
   Crosshair,
@@ -65,7 +66,7 @@ interface ConvexSyncActions {
   }) => void;
   respawn: () => void;
   saveCalibration: (yawOffsetDeg: number) => void;
-  requestRecalibrate: () => void;
+  requestRecalibrate: () => Promise<void>;
 }
 
 interface ConvexMatchSyncProps {
@@ -81,7 +82,8 @@ interface ConvexMatchSyncProps {
     weaponId: WeaponId;
   }>;
   onPlayersUpdate: (players: RoomPlayerRecord[]) => void;
-  onEvent: (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => void;
+  onHostUpdate: (hostId: string) => void;
+  onEvent:(ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => void;
   onActionsReady: (actions: ConvexSyncActions | null) => void;
 }
 
@@ -91,6 +93,7 @@ function ConvexMatchSync({
   userId,
   stateRef,
   onPlayersUpdate,
+  onHostUpdate,
   onEvent,
   onActionsReady,
 }: ConvexMatchSyncProps) {
@@ -105,6 +108,7 @@ function ConvexMatchSync({
   const setPlayerCalibration = useMutation(roomsApi.setPlayerCalibration);
   const requestRecalibrate = useMutation(roomsApi.requestRecalibrate);
   const seenIdsRef = useRef<Set<string>>(new Set());
+  const initialSnapshotSeenRef = useRef(false);
 
   useEffect(() => {
     onActionsReady({
@@ -117,8 +121,8 @@ function ConvexMatchSync({
       saveCalibration: (yawOffsetDeg) => {
         void setPlayerCalibration({ roomId, userId, yawOffsetDeg });
       },
-      requestRecalibrate: () => {
-        void requestRecalibrate({ roomId, actorId: userId });
+      requestRecalibrate: async () => {
+        await requestRecalibrate({ roomId, actorId: userId });
       },
     });
     return () => onActionsReady(null);
@@ -135,15 +139,23 @@ function ConvexMatchSync({
   useEffect(() => {
     if (!snapshot) return;
     onPlayersUpdate(snapshot.players);
+    onHostUpdate(snapshot.room.hostId);
+    const isFirstSnapshot = !initialSnapshotSeenRef.current;
+    initialSnapshotSeenRef.current = true;
     snapshot.events.forEach((ev) => {
       if (seenIdsRef.current.has(ev._id)) return;
       seenIdsRef.current.add(ev._id);
-      if (seenIdsRef.current.size > 300) seenIdsRef.current.clear();
+      // Recalibrate requests already in the room history when we joined are stale.
+      if (isFirstSnapshot && ev.type === 'recalibrate') return;
       onEvent(ev, (args) => {
         void recordHit({ roomId, ...args });
       });
     });
-  }, [onEvent, onPlayersUpdate, recordHit, roomId, snapshot]);
+    // Keep memory bounded without forgetting events still in the snapshot window.
+    if (seenIdsRef.current.size > 300) {
+      seenIdsRef.current = new Set(snapshot.events.map((ev) => ev._id));
+    }
+  }, [onEvent, onHostUpdate, onPlayersUpdate, recordHit, roomId, snapshot]);
 
   // 1 Hz state sync to Convex
   useEffect(() => {
@@ -236,6 +248,8 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
   const [targets, setTargets] = useState<TargetState[]>(INITIAL_TARGETS);
   const [peerPlayers, setPeerPlayers] = useState<RoomPlayerRecord[]>(session.players ?? []);
+  const [roomHostId, setRoomHostId] = useState<string | null>(null);
+  const isHost = isMultiplayer && roomHostId === session.userId;
   const [score, setScore] = useState(0);
   const [statusBanner, setStatusBanner] = useState<string | null>(null);
 
@@ -690,6 +704,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           userId={session.userId}
           stateRef={stateRef}
           onPlayersUpdate={setPeerPlayers}
+          onHostUpdate={setRoomHostId}
           onEvent={handleConvexEvent}
           onActionsReady={(actions) => {
             convexActionsRef.current = actions;
@@ -1061,7 +1076,21 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           isMultiplayer={isMultiplayer}
           onLockForward={lockForwardCalibration}
           onRequestRoomRecal={
-            isMultiplayer ? () => convexActionsRef.current?.requestRecalibrate() : undefined
+            isHost
+              ? () => {
+                  convexActionsRef.current
+                    ?.requestRecalibrate()
+                    .then(() => pushFeed('Recalibration sent to all players', 'info'))
+                    .catch((err: unknown) =>
+                      pushFeed(
+                        err instanceof ConvexError && typeof err.data === 'string'
+                          ? err.data
+                          : 'Recalibration request failed',
+                        'info',
+                      ),
+                    );
+                }
+              : undefined
           }
           onClose={() => setShowCalModal(false)}
         />

@@ -1,5 +1,7 @@
 import { mutation, query } from './_generated/server';
-import { v } from 'convex/values';
+import { ConvexError, v } from 'convex/values';
+
+const RECALIBRATE_COOLDOWN_MS = 15_000;
 
 const ROOM_CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -364,6 +366,22 @@ export const setPlayerCalibration = mutation({
 export const requestRecalibrate = mutation({
   args: { roomId: v.id('rooms'), actorId: v.string() },
   handler: async (ctx, args) => {
+    const room = await ctx.db.get(args.roomId);
+    if (!room) throw new Error('Room not found.');
+    if (room.hostId !== args.actorId) throw new ConvexError('Only the host can request recalibration.');
+    if (room.status === 'ended') throw new ConvexError('Match has ended.');
+
+    const now = Date.now();
+    const recentEvents = await ctx.db
+      .query('matchEvents')
+      .withIndex('by_room_time', (q) =>
+        q.eq('roomId', args.roomId).gte('createdAt', now - RECALIBRATE_COOLDOWN_MS),
+      )
+      .collect();
+    if (recentEvents.some((ev) => ev.type === 'recalibrate')) {
+      throw new ConvexError('Recalibration was just requested. Wait a few seconds.');
+    }
+
     await ctx.db.insert('matchEvents', {
       roomId: args.roomId,
       type: 'recalibrate',
