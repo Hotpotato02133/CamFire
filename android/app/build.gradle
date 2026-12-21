@@ -13,8 +13,10 @@ android {
     defaultConfig {
         applicationId "com.camfire.app"
         minSdkVersion rootProject.ext.minSdkVersion
-        versionCode 1
-        versionName "1.0"
+        // CI sets these per build so every APK is distinguishable on the phone
+        // (Settings > Apps > CamFire); local builds fall back to 1 / "dev".
+        versionCode Integer.parseInt(System.getenv("CAMFIRE_VERSION_CODE") ?: "1")
+        versionName System.getenv("CAMFIRE_VERSION_NAME") ?: "dev"
         testInstrumentationRunner "androidx.test.runner.AndroidJUnitRunner"
         aaptOptions {
              // Files and dirs to omit from the packaged assets dir, modified to accommodate modern web apps.

@@ -1,5 +1,8 @@
 name: Build Android APK
 
+# Pushes to main build automatically. To build the LATEST code by hand, use
+# Actions > Build Android APK > "Run workflow". Do not use "Re-run jobs" on an old
+# run: a re-run rebuilds the commit that run started from, not the newest code.
 on:
   push:
     branches: [main, master]
@@ -8,6 +11,11 @@ on:
 permissions:
   contents: read
 
+# A newer push supersedes an in-flight build of the same branch
+concurrency:
+  group: android-apk-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-apk:
     runs-on: ubuntu-latest
@@ -15,6 +23,30 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Compute build version
+        id: ver
+        run: |
+          sha="${GITHUB_SHA::7}"
+          # versionCode must grow for every build so Android treats it as an update
+          code=$(( GITHUB_RUN_NUMBER * 100 + GITHUB_RUN_ATTEMPT ))
+          name="0.1.${GITHUB_RUN_NUMBER}"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+          echo "label=$name · $sha" >> "$GITHUB_OUTPUT"
+
+          latest=$(git ls-remote origin "refs/heads/${GITHUB_REF_NAME}" | cut -f1)
+          {
+            echo "### CamFire APK ${name} (${sha})"
+            echo "- Commit: \`${GITHUB_SHA}\`"
+            echo "- versionCode: ${code} · run attempt ${GITHUB_RUN_ATTEMPT}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$latest" ] && [ "$latest" != "$GITHUB_SHA" ]; then
+            msg="This run builds commit ${sha}, but ${GITHUB_REF_NAME} is now at ${latest::7}. Re-running an old run rebuilds OLD code - use 'Run workflow' to build the latest."
+            echo "::warning title=Building an older commit::${msg}"
+            echo "- :warning: ${msg}" >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -27,6 +59,12 @@ jobs:
         with:
           distribution: 'temurin'
           java-version: '21'
+          # Reuse Gradle downloads between runs (avoids Maven Central 429 rate limits)
+          cache: 'gradle'
+          cache-dependency-path: |
+            android/*.gradle
+            android/app/*.gradle
+            android/gradle/wrapper/gradle-wrapper.properties
 
       - name: Set up Android SDK
         uses: android-actions/setup-android@v3
@@ -40,21 +78,51 @@ jobs:
       - name: Build web app & sync Capacitor Android
         env:
           VITE_CONVEX_URL: ${{ secrets.VITE_CONVEX_URL }}
+          VITE_APP_VERSION: ${{ steps.ver.outputs.label }}
         run: |
+          rm -rf dist android/app/src/main/assets/public
           npm run build
           npx cap sync android
 
-      - name: Grant execute permission for gradlew
-        working-directory: android
-        run: chmod +x gradlew
+      - name: Install stable signing key
+        env:
+          SIGNING_KEYSTORE_B64: ${{ secrets.ANDROID_SIGNING_KEYSTORE_B64 }}
+        run: |
+          # Every runner otherwise generates a new random debug key, and Android refuses to
+          # install an APK over an app signed with a different key (old version stays).
+          if [ -n "$SIGNING_KEYSTORE_B64" ]; then
+            mkdir -p ~/.android
+            echo "$SIGNING_KEYSTORE_B64" | base64 -d > ~/.android/debug.keystore
+            echo "Using the repository signing key."
+          else
+            echo "::warning title=No signing key secret::ANDROID_SIGNING_KEYSTORE_B64 is not set, so this APK gets a one-off key and cannot update a previously installed CamFire. Uninstall the old app first, or add the secret."
+          fi
 
       - name: Build Debug APK
         working-directory: android
-        run: ./gradlew assembleDebug --no-daemon
+        env:
+          CAMFIRE_VERSION_CODE: ${{ steps.ver.outputs.code }}
+          CAMFIRE_VERSION_NAME: ${{ steps.ver.outputs.name }}
+        run: |
+          chmod +x gradlew
+          # Retry transient dependency download failures (e.g. HTTP 429 from Maven Central)
+          for attempt in 1 2 3; do
+            if ./gradlew assembleDebug --no-daemon; then exit 0; fi
+            echo "::warning::Gradle build attempt ${attempt} failed; retrying in $((attempt * 30))s"
+            sleep $((attempt * 30))
+          done
+          exit 1
+
+      - name: Name APK after its version
+        run: |
+          mkdir -p out
+          cp android/app/build/outputs/apk/debug/app-debug.apk \
+            "out/camfire-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.sha }}-debug.apk"
+          ls -la out
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: camfire-debug-apk
-          path: android/app/build/outputs/apk/debug/app-debug.apk
+          name: camfire-${{ steps.ver.outputs.name }}-${{ steps.ver.outputs.sha }}-debug-apk
+          path: out/*.apk
           retention-days: 14

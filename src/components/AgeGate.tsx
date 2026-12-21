@@ -1,4 +1,5 @@
 import { ShieldAlert, Crosshair } from 'lucide-react';
+import { APP_VERSION } from '../lib/appVersion';
 
 interface AgeGateProps {
   onConfirm: () => void;
@@ -43,6 +44,7 @@ export function AgeGate({ onConfirm }: AgeGateProps) {
         <p className="mt-3 text-center text-[11px] text-neutral-500">
           Tip: On desktop without a phone gyroscope, drag the viewport to aim and test hit-cone math.
         </p>
+        <p className="mt-2 text-center font-mono text-[10px] text-neutral-600">Build {APP_VERSION}</p>
       </div>
     </div>
   );

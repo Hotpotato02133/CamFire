@@ -1,4 +1,5 @@
 import { useState } from 'react';
+import { APP_VERSION } from '../lib/appVersion';
 import {
   Compass,
   EyeOff,
@@ -172,6 +173,7 @@ export function MatchMenuModal({
               <LogOut className="h-4 w-4" />
               Leave Match to Lobby
             </button>
+            <p className="pt-1 text-center font-mono text-[10px] text-neutral-500">CamFire build {APP_VERSION}</p>
           </div>
         ) : (
           <div className="space-y-1.5">
