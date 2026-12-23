@@ -23,7 +23,6 @@ export const roomsApi = {
   kickPlayer: anyApi.rooms.kickPlayer,
   updatePlayerState: anyApi.rooms.updatePlayerState,
   fireShot: anyApi.rooms.fireShot,
-  recordHit: anyApi.rooms.recordHit,
   respawnPlayer: anyApi.rooms.respawnPlayer,
   leaveRoom: anyApi.rooms.leaveRoom,
   setPlayerCalibration: anyApi.rooms.setPlayerCalibration,

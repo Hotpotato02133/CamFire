@@ -2,7 +2,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useMutation, useQuery } from 'convex/react';
 import { ConvexError } from 'convex/values';
 import { Crosshair, Focus, Repeat, RotateCcw, Settings, Shield } from 'lucide-react';
-import { WEAPON_LIST, WEAPON_MAP, type FireMode, type WeaponId } from '../lib/weapons';
+import { WEAPON_LIST, type FireMode, type WeaponId, type WeaponSpec } from '../lib/weapons';
 import {
   applyYawCalibration,
   evaluateShot,
@@ -41,6 +41,20 @@ const INITIAL_TARGETS: TargetState[] = [
 const TRANSPARENT_POSTER =
   'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7';
 
+const RESPAWN_SECONDS = 10;
+
+/** The target the crosshair resolves against: the closest one whose hit cone contains the shot. */
+function pickShotTarget(yawDeg: number, pitchDeg: number, targets: TargetState[], weapon: WeaponSpec) {
+  let best: { target: TargetState; index: number; result: ReturnType<typeof evaluateShot> } | null = null;
+  targets.forEach((target, index) => {
+    const result = evaluateShot(yawDeg, pitchDeg, target, weapon);
+    if ((result.hit || result.blocked) && (!best || result.angularErrorDeg < best.result.angularErrorDeg)) {
+      best = { target, index, result };
+    }
+  });
+  return best as { target: TargetState; index: number; result: ReturnType<typeof evaluateShot> } | null;
+}
+
 interface HitFeedback {
   id: number;
   kind: 'body' | 'center' | 'blocked';
@@ -53,13 +67,28 @@ interface FeedEntry {
   tone: 'hit' | 'block' | 'kill' | 'info';
 }
 
+/** What the server decided about one shot (see convex/rooms.ts fireShot). */
+type ShotOutcome =
+  | { outcome: 'miss' }
+  | { outcome: 'blocked'; targetId: string }
+  | {
+      outcome: 'hit';
+      targetId: string;
+      damage: number;
+      nextHp: number;
+      isKill: boolean;
+      zone: 'center' | 'body';
+    };
+
 interface ConvexSyncActions {
   fireShot: (args: {
     shotId: string;
     weaponId: WeaponId;
     yawDeg: number;
     pitchDeg: number;
-  }) => void;
+    targetId?: string;
+    zone?: 'center' | 'body';
+  }) => Promise<ShotOutcome | null>;
   respawn: () => void;
   saveCalibration: (yawOffsetDeg: number) => void;
   requestRecalibrate: () => Promise<void>;
@@ -77,9 +106,11 @@ interface ConvexMatchSyncProps {
     alive: boolean;
     weaponId: WeaponId;
   }>;
+  /** Pushed to the server immediately on change so incoming shots see cover right away. */
+  inCover: boolean;
   onPlayersUpdate: (players: RoomPlayerRecord[]) => void;
   onHostUpdate: (hostId: string) => void;
-  onEvent: (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => void;
+  onEvent: (ev: MatchEventRecord) => void;
   onActionsReady: (actions: ConvexSyncActions | null) => void;
 }
 
@@ -88,6 +119,7 @@ function ConvexMatchSync({
   roomCode,
   userId,
   stateRef,
+  inCover,
   onPlayersUpdate,
   onHostUpdate,
   onEvent,
@@ -99,7 +131,6 @@ function ConvexMatchSync({
     | undefined;
   const updatePlayerState = useMutation(roomsApi.updatePlayerState);
   const fireShot = useMutation(roomsApi.fireShot);
-  const recordHit = useMutation(roomsApi.recordHit);
   const respawnPlayer = useMutation(roomsApi.respawnPlayer);
   const setPlayerCalibration = useMutation(roomsApi.setPlayerCalibration);
   const requestRecalibrate = useMutation(roomsApi.requestRecalibrate);
@@ -108,9 +139,8 @@ function ConvexMatchSync({
 
   useEffect(() => {
     onActionsReady({
-      fireShot: (args) => {
-        void fireShot({ roomId, actorId: userId, ...args });
-      },
+      fireShot: (args) =>
+        (fireShot({ roomId, actorId: userId, ...args }) as Promise<ShotOutcome>).catch(() => null),
       respawn: () => {
         void respawnPlayer({ roomId, userId });
       },
@@ -141,34 +171,40 @@ function ConvexMatchSync({
     snapshot.events.forEach((ev) => {
       if (seenIdsRef.current.has(ev._id)) return;
       seenIdsRef.current.add(ev._id);
-      // Recalibrate requests already in the room history when we joined are stale.
-      if (isFirstSnapshot && ev.type === 'recalibrate') return;
-      onEvent(ev, (args) => {
-        void recordHit({ roomId, ...args });
-      });
+      // Events already in the room history when we joined (old hits, recalibrate
+      // requests) are stale: don't replay them.
+      if (isFirstSnapshot) return;
+      onEvent(ev);
     });
     // Keep memory bounded without forgetting events still in the snapshot window.
     if (seenIdsRef.current.size > 300) {
       seenIdsRef.current = new Set(snapshot.events.map((ev) => ev._id));
     }
-  }, [onEvent, onHostUpdate, onPlayersUpdate, recordHit, roomId, snapshot]);
+  }, [onEvent, onHostUpdate, onPlayersUpdate, snapshot]);
+
+  // HP and life are owned by the server, so the heartbeat only reports aim, weapon and cover.
+  const pushState = useCallback(() => {
+    const s = stateRef.current;
+    void updatePlayerState({
+      roomId,
+      userId,
+      weaponId: s.weaponId,
+      yawDeg: s.yawDeg,
+      pitchDeg: s.pitchDeg,
+      isInCover: s.inCover,
+    }).catch(() => {});
+  }, [roomId, stateRef, updatePlayerState, userId]);
 
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const s = stateRef.current;
-      void updatePlayerState({
-        roomId,
-        userId,
-        weaponId: s.weaponId,
-        yawDeg: s.yawDeg,
-        pitchDeg: s.pitchDeg,
-        isInCover: s.inCover,
-        hp: s.hp,
-        isAlive: s.alive,
-      });
-    }, 1000);
+    const timer = window.setInterval(pushState, 1000);
     return () => window.clearInterval(timer);
-  }, [roomId, stateRef, updatePlayerState, userId]);
+  }, [pushState]);
+
+  // Taking or leaving cover is reported at once rather than on the next heartbeat
+  useEffect(() => {
+    stateRef.current = { ...stateRef.current, inCover };
+    pushState();
+  }, [inCover, pushState, stateRef]);
 
   return null;
 }
@@ -226,6 +262,10 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
 
   const [hp, setHp] = useState(100);
   const [alive, setAlive] = useState(true);
+  // Mirrors `alive` synchronously so server updates and events never eliminate twice
+  const aliveRef = useRef(true);
+  // Set while our respawn request is on its way; `deaths` tells a fresh kill from a stale record
+  const respawnPendingRef = useRef<{ at: number; deaths: number } | null>(null);
   const [respawnSec, setRespawnSec] = useState(0);
   const [damageFlashSeq, setDamageFlashSeq] = useState(0);
 
@@ -255,6 +295,10 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     targetsRef.current = targets;
   }, [targets]);
   const [peerPlayers, setPeerPlayers] = useState<RoomPlayerRecord[]>(session.players ?? []);
+  const peerPlayersRef = useRef(peerPlayers);
+  useEffect(() => {
+    peerPlayersRef.current = peerPlayers;
+  }, [peerPlayers]);
   const [roomHostId, setRoomHostId] = useState<string | null>(null);
   const isHost = isMultiplayer && roomHostId === session.userId;
   const [score, setScore] = useState(0);
@@ -271,6 +315,25 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   const sectorMap = useMemo(
     () => assignSectorBearings(peerPlayers, session.userId),
     [peerPlayers, session.userId],
+  );
+
+  const displayedTargets: TargetState[] = useMemo(
+    () =>
+      isMultiplayer
+        ? peerPlayers
+            .filter((p) => p.userId !== session.userId)
+            .map((p) => ({
+              id: p.userId,
+              label: p.callsign,
+              bearingDeg: sectorMap[p.userId] ?? 0,
+              pitchDeg: p.pitchDeg,
+              hp: p.hp,
+              maxHp: 100,
+              inCover: p.isInCover,
+              alive: p.isAlive,
+            }))
+        : targets,
+    [isMultiplayer, peerPlayers, sectorMap, session.userId, targets],
   );
 
   const showBanner = useCallback((msg: string) => {
@@ -453,6 +516,11 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
       const next = respawnSec - 1;
       setRespawnSec(next);
       if (next === 0) {
+        const selfRec = peerPlayersRef.current.find((p) => p.userId === session.userId);
+        if (isMultiplayer) {
+          respawnPendingRef.current = { at: performance.now(), deaths: selfRec?.deaths ?? 0 };
+        }
+        aliveRef.current = true;
         setHp(100);
         setAlive(true);
         showBanner('RESPAWNED');
@@ -460,91 +528,80 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
       }
     }, 1000);
     return () => window.clearTimeout(t);
-  }, [alive, respawnSec, showBanner]);
+  }, [alive, isMultiplayer, respawnSec, session.userId, showBanner]);
 
+  const eliminateSelf = useCallback(() => {
+    if (!aliveRef.current) return;
+    aliveRef.current = false;
+    respawnPendingRef.current = null;
+    setHp(0);
+    setAlive(false);
+    setRespawnSec(RESPAWN_SECONDS);
+    showBanner(`ELIMINATED — RESPAWN IN ${RESPAWN_SECONDS}s`);
+  }, [showBanner]);
+
+  const callsignOf = useCallback(
+    (userId: string) => peerPlayersRef.current.find((p) => p.userId === userId)?.callsign ?? 'Enemy',
+    [],
+  );
+
+  // Damage is applied by the server; these events only drive the victim's feedback.
   const handleConvexEvent = useCallback(
-    (ev: MatchEventRecord, recordHit: (args: Record<string, unknown>) => void) => {
+    (ev: MatchEventRecord) => {
       if (ev.type === 'recalibrate') {
         setShowCalModal(true);
         pushFeed('Room recalibration requested', 'info');
         return;
       }
+      if (ev.targetId !== session.userId || ev.actorId === session.userId) return;
 
-      if (ev.type === 'fire' && ev.actorId !== session.userId && ev.weaponId && ev.shotId) {
-        const self = stateRef.current;
-        if (!self.alive) return;
-        const shooterWeapon = WEAPON_MAP[ev.weaponId];
-        if (!shooterWeapon) return;
-
-        const result = evaluateShot(
-          ev.yawDeg ?? 0,
-          ev.pitchDeg ?? 0,
-          {
-            id: session.userId,
-            label: session.callsign,
-            bearingDeg: normalize360((sectorMap[ev.actorId] ?? 0) + 180),
-            pitchDeg: self.pitchDeg,
-            hp: self.hp,
-            maxHp: 100,
-            inCover: self.inCover,
-            alive: self.alive,
-          },
-          shooterWeapon,
-        );
-
-        if (result.blocked) {
-          soundEngine.playBlocked();
-          pushFeed('Incoming shot blocked by cover', 'block');
-          recordHit({
-            shotId: ev.shotId,
-            shooterId: ev.actorId,
-            targetId: session.userId,
-            blocked: true,
-            damage: 0,
-            nextHp: self.hp,
-            isKill: false,
-          });
-        } else if (result.hit) {
-          const nextHp = Math.max(0, self.hp - result.damage);
-          const isKill = nextHp === 0;
-          setHp(nextHp);
-          setDamageFlashSeq((s) => s + 1);
-          triggerHaptics(isKill ? [100, 40, 120] : [55]);
-          pushFeed(`Hit for -${result.damage} HP`, isKill ? 'kill' : 'hit');
-          if (isKill) {
-            setAlive(false);
-            setRespawnSec(10);
-            showBanner('ELIMINATED — RESPAWN IN 10s');
-          }
-          recordHit({
-            shotId: ev.shotId,
-            shooterId: ev.actorId,
-            targetId: session.userId,
-            blocked: false,
-            damage: result.damage,
-            nextHp,
-            isKill,
-            zone: result.zone === 'center' ? 'center' : 'body',
-          });
-        }
-      } else if (ev.type === 'hit_confirm' && ev.actorId === session.userId) {
-        const zone = ev.zone === 'center' ? 'center' : 'body';
-        soundEngine.playHitmarker(zone === 'center');
-        setHitFeedback({ id: ev.createdAt, kind: zone, damage: ev.damage ?? 0 });
-        setScore((s) => s + (ev.damage ?? 0));
+      if (ev.type === 'hit_blocked') {
+        soundEngine.playBlocked();
+        pushFeed(`${callsignOf(ev.actorId)}'s shot blocked by cover`, 'block');
+      } else if (ev.type === 'hit_confirm') {
+        const damage = ev.damage ?? 0;
+        if (typeof ev.nextHp === 'number' && aliveRef.current) setHp(ev.nextHp);
+        setDamageFlashSeq((n) => n + 1);
+        triggerHaptics(ev.isKill ? [100, 40, 120] : [55]);
         pushFeed(
-          ev.isKill ? `Eliminated target (+${ev.damage})` : `${zone.toUpperCase()} hit -${ev.damage}`,
+          ev.isKill
+            ? `Eliminated by ${callsignOf(ev.actorId)}`
+            : `Hit by ${callsignOf(ev.actorId)} -${damage} HP`,
           ev.isKill ? 'kill' : 'hit',
         );
-        if (ev.isKill) showBanner('ELIMINATION!');
-      } else if (ev.type === 'hit_blocked' && ev.actorId === session.userId) {
-        soundEngine.playBlocked();
-        setHitFeedback({ id: ev.createdAt, kind: 'blocked', damage: 0 });
-        pushFeed('Shot blocked — target in cover', 'block');
+        if (ev.isKill) eliminateSelf();
       }
     },
-    [pushFeed, sectorMap, session.callsign, session.userId, showBanner],
+    [callsignOf, eliminateSelf, pushFeed, session.userId],
   );
+
+  // The server's record of us is the source of truth for HP and life.
+  const selfRecord = isMultiplayer ? peerPlayers.find((p) => p.userId === session.userId) : undefined;
+  useEffect(() => {
+    if (!selfRecord) return;
+    const pending = respawnPendingRef.current;
+    if (pending) {
+      if (selfRecord.deaths > pending.deaths) {
+        // Killed again right after respawning
+        respawnPendingRef.current = null;
+        aliveRef.current = true;
+      } else if (selfRecord.isAlive) {
+        respawnPendingRef.current = null;
+      } else {
+        // The server has not seen our respawn yet; ask again if it got lost
+        if (performance.now() - pending.at > 4000) {
+          pending.at = performance.now();
+          convexActionsRef.current?.respawn();
+        }
+        return;
+      }
+    }
+    if (!selfRecord.isAlive) {
+      eliminateSelf();
+      return;
+    }
+    if (aliveRef.current) setHp(selfRecord.hp);
+  }, [eliminateSelf, selfRecord]);
 
   // Reload progress animation
   useEffect(() => {
@@ -606,22 +663,9 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
   const resolveSoloShot = useCallback(
     (now: number) => {
       const currentTargets = targetsRef.current;
-      let bestTargetIndex = -1;
-      let bestError = Infinity;
-      let bestEval: ReturnType<typeof evaluateShot> | null = null;
-
-      currentTargets.forEach((t, idx) => {
-        const res = evaluateShot(yawDeg, pitchDeg, t, weapon);
-        if ((res.hit || res.blocked) && res.angularErrorDeg < bestError) {
-          bestError = res.angularErrorDeg;
-          bestTargetIndex = idx;
-          bestEval = res;
-        }
-      });
-
-      if (bestTargetIndex === -1 || !bestEval) return;
-      const evalResult = bestEval as ReturnType<typeof evaluateShot>;
-      const hitTarget = currentTargets[bestTargetIndex];
+      const picked = pickShotTarget(yawDeg, pitchDeg, currentTargets, weapon);
+      if (!picked) return;
+      const { result: evalResult, target: hitTarget, index: bestTargetIndex } = picked;
 
       if (evalResult.blocked) {
         soundEngine.playBlocked();
@@ -679,12 +723,38 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     setShotSeq((n) => n + 1);
 
     if (isMultiplayer) {
-      convexActionsRef.current?.fireShot({
+      // Resolve against the opponents exactly as this player sees them on screen;
+      // the server applies the damage (or blocks it if the target is in cover).
+      const picked = pickShotTarget(yawDeg, pitchDeg, displayedTargets, weapon);
+      const pending = convexActionsRef.current?.fireShot({
         shotId: createShotId(session.userId),
         weaponId: weapon.id,
         yawDeg,
         pitchDeg,
+        targetId: picked?.target.id,
+        zone: picked ? (picked.result.zone === 'center' ? 'center' : 'body') : undefined,
       });
+      if (picked && pending) {
+        const label = picked.target.label;
+        void pending.then((res) => {
+          if (!res || res.outcome === 'miss') return;
+          const at = Date.now();
+          if (res.outcome === 'blocked') {
+            soundEngine.playBlocked();
+            setHitFeedback({ id: at, kind: 'blocked', damage: 0 });
+            pushFeed(`${label} blocked — in cover`, 'block');
+            return;
+          }
+          soundEngine.playHitmarker(res.zone === 'center');
+          setHitFeedback({ id: at, kind: res.zone, damage: res.damage });
+          setScore((sc) => sc + res.damage);
+          pushFeed(
+            res.isKill ? `Eliminated ${label} (+${res.damage})` : `${label} ${res.zone.toUpperCase()} -${res.damage}`,
+            res.isKill ? 'kill' : 'hit',
+          );
+          if (res.isKill) showBanner('ELIMINATION!');
+        });
+      }
     } else {
       resolveSoloShot(now);
     }
@@ -693,13 +763,16 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     window.setTimeout(ensureCameraPlaying, 120);
   }, [
     alive,
+    displayedTargets,
     ensureCameraPlaying,
     inCover,
     isMultiplayer,
     isReloading,
     pitchDeg,
+    pushFeed,
     resolveSoloShot,
     session.userId,
+    showBanner,
     showCalModal,
     showMenuModal,
     stowed,
@@ -708,13 +781,23 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     yawDeg,
   ]);
 
+  // Auto-fire calls through this ref so every round uses the current aim and targets,
+  // not the ones captured when the trigger was first pressed.
+  const fireOnceRef = useRef(fireOnce);
+  useEffect(() => {
+    fireOnceRef.current = fireOnce;
+  }, [fireOnce]);
+
   const handleFireDown = () => {
     soundEngine.unlock();
     ensureCameraPlaying();
     fireOnce();
     if (fireMode === 'auto' && weapon.allowModeToggle) {
       stopAutoFire();
-      autoFireTimerRef.current = window.setInterval(fireOnce, Math.max(65, 60000 / weapon.rpm));
+      autoFireTimerRef.current = window.setInterval(
+        () => fireOnceRef.current(),
+        Math.max(65, 60000 / weapon.rpm),
+      );
     }
   };
 
@@ -753,21 +836,6 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
     dragStartRef.current = null;
   };
 
-  const displayedTargets: TargetState[] = isMultiplayer
-    ? peerPlayers
-        .filter((p) => p.userId !== session.userId)
-        .map((p) => ({
-          id: p.userId,
-          label: p.callsign,
-          bearingDeg: sectorMap[p.userId] ?? 0,
-          pitchDeg: p.pitchDeg,
-          hp: p.hp,
-          maxHp: 100,
-          inCover: p.isInCover,
-          alive: p.isAlive,
-        }))
-    : targets;
-
   const lockDiag = useMemo(
     () => getClosestTargetLock(yawDeg, pitchDeg, displayedTargets, weapon),
     [displayedTargets, pitchDeg, weapon, yawDeg],
@@ -796,6 +864,7 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           roomCode={session.roomCode}
           userId={session.userId}
           stateRef={stateRef}
+          inCover={inCover}
           onPlayersUpdate={setPeerPlayers}
           onHostUpdate={setRoomHostId}
           onEvent={handleConvexEvent}
@@ -904,8 +973,10 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
         </div>
       )}
 
-      {/* Minimalist Top HUD (safe-area aware, zero clutter) */}
-      <div className="pointer-events-none fixed inset-x-0 top-0 z-30 flex items-start justify-between px-4 pt-[max(0.75rem,env(safe-area-inset-top))]">
+      {/* Minimalist Top HUD (safe-area aware, zero clutter). Sits above the eliminated
+          overlay so Settings stays reachable, and keeps clear of the screen edge where
+          Android's status bar / gesture area swallows taps. */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 z-[45] flex items-start justify-between pl-[max(1rem,env(safe-area-inset-left))] pr-[max(1rem,env(safe-area-inset-right))] pt-[max(1rem,env(safe-area-inset-top))]">
         {/* Top-left: HP bar + Alive/Score */}
         <div className="flex items-center gap-2 rounded-full border border-white/10 bg-black/60 px-3 py-1.5">
           <div className="h-2 w-16 overflow-hidden rounded-full bg-white/15">
@@ -921,39 +992,17 @@ export function FpsHud({ session, onExitToLobby }: FpsHudProps) {
           </span>
         </div>
 
-        {/* Top-center: Sleek Compass Strip */}
-        {!stowed && alive && (
-          <div className="relative h-6 w-[min(46vw,250px)] overflow-hidden rounded-full border border-white/10 bg-black/60">
-            <div className="absolute left-1/2 top-0 h-full w-[1.5px] -translate-x-1/2 bg-lime-400/80" />
-            <span className="absolute left-2 top-1/2 -translate-y-1/2 font-mono text-[9px] text-white/40">
-              {yawDeg.toFixed(0)}°
-            </span>
-            {displayedTargets.map((t) => {
-              if (!t.alive) return null;
-              const dYaw = shortestAngleDeg(yawDeg, t.bearingDeg);
-              const clamped = Math.max(-85, Math.min(85, dYaw));
-              const leftPct = 50 + (clamped / 90) * 44;
-              return (
-                <div
-                  key={`blip-${t.id}`}
-                  style={{ left: `${leftPct}%` }}
-                  className={`absolute top-1/2 h-2.5 w-2.5 -translate-x-1/2 -translate-y-1/2 rounded-full border border-black ${
-                    t.inCover ? 'bg-sky-400' : 'bg-amber-400'
-                  }`}
-                />
-              );
-            })}
-          </div>
-        )}
-
         {/* Top-right: Single Round Settings/Menu Button */}
         <button
           type="button"
-          onClick={() => setShowMenuModal(true)}
+          onClick={() => {
+            stopAutoFire();
+            setShowMenuModal(true);
+          }}
           aria-label="Open match settings"
-          className="pointer-events-auto flex h-9 w-9 cursor-pointer items-center justify-center rounded-full border border-white/20 bg-black/65 text-white transition active:scale-90"
+          className="pointer-events-auto flex h-11 w-11 shrink-0 cursor-pointer touch-manipulation items-center justify-center rounded-full border border-white/25 bg-black/70 text-white transition active:scale-90"
         >
-          <Settings className="h-4 w-4" />
+          <Settings className="h-5 w-5" />
         </button>
       </div>
 

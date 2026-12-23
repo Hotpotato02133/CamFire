@@ -1,5 +1,8 @@
 import { mutation, query } from './_generated/server';
 import { ConvexError, v } from 'convex/values';
+import { WEAPON_MAP, type WeaponId } from '../src/lib/weapons';
+
+const CENTER_MULTIPLIER = 1.25;
 
 const RECALIBRATE_COOLDOWN_MS = 15_000;
 
@@ -202,8 +205,10 @@ export const updatePlayerState = mutation({
     yawDeg: v.number(),
     pitchDeg: v.number(),
     isInCover: v.boolean(),
-    hp: v.number(),
-    isAlive: v.boolean(),
+    // Accepted from older app builds but ignored: HP and life are server-authoritative,
+    // otherwise a client's periodic heartbeat would undo the damage it just took.
+    hp: v.optional(v.number()),
+    isAlive: v.optional(v.boolean()),
   },
   handler: async (ctx, args) => {
     const player = await ctx.db
@@ -212,18 +217,21 @@ export const updatePlayerState = mutation({
       .first();
     if (!player) return;
 
-    await ctx.db.patch(player._id, {
+    await ctx.db.patch('roomPlayers', player._id, {
       weaponId: args.weaponId,
       yawDeg: args.yawDeg,
       pitchDeg: args.pitchDeg,
       isInCover: args.isInCover,
-      hp: Math.max(0, Math.min(100, args.hp)),
-      isAlive: args.isAlive,
       lastSeenAt: Date.now(),
     });
   },
 });
 
+/**
+ * Resolves one shot. The shooter's client picks the opponent under its crosshair
+ * (targetId + zone); the server checks that both players are alive and that the
+ * target is not in cover, then applies the weapon's damage in the same transaction.
+ */
 export const fireShot = mutation({
   args: {
     roomId: v.id('rooms'),
@@ -232,76 +240,80 @@ export const fireShot = mutation({
     weaponId: v.string(),
     yawDeg: v.number(),
     pitchDeg: v.number(),
-  },
-  handler: async (ctx, args) => {
-    await ctx.db.insert('matchEvents', {
-      roomId: args.roomId,
-      type: 'fire',
-      shotId: args.shotId,
-      actorId: args.actorId,
-      weaponId: args.weaponId,
-      yawDeg: args.yawDeg,
-      pitchDeg: args.pitchDeg,
-      createdAt: Date.now(),
-    });
-  },
-});
-
-export const recordHit = mutation({
-  args: {
-    roomId: v.id('rooms'),
-    shotId: v.string(),
-    shooterId: v.string(),
-    targetId: v.string(),
-    blocked: v.boolean(),
-    damage: v.number(),
-    nextHp: v.number(),
-    isKill: v.boolean(),
+    targetId: v.optional(v.string()),
     zone: v.optional(v.union(v.literal('center'), v.literal('body'))),
   },
   handler: async (ctx, args) => {
-    const clampedHp = Math.max(0, Math.min(100, args.nextHp));
+    const miss = { outcome: 'miss' as const };
+    if (!args.targetId || args.targetId === args.actorId) return miss;
 
-    await ctx.db.insert('matchEvents', {
-      roomId: args.roomId,
-      type: args.blocked ? 'hit_blocked' : 'hit_confirm',
-      shotId: args.shotId,
-      actorId: args.shooterId,
-      targetId: args.targetId,
-      damage: args.blocked ? 0 : args.damage,
-      nextHp: clampedHp,
-      isKill: args.blocked ? false : args.isKill,
-      zone: args.zone,
-      createdAt: Date.now(),
-    });
+    const room = await ctx.db.get('rooms', args.roomId);
+    if (!room || room.status === 'ended') return miss;
 
-    if (args.blocked) return;
+    const weapon = WEAPON_MAP[args.weaponId as WeaponId];
+    if (!weapon) return miss;
+
+    const shooter = await ctx.db
+      .query('roomPlayers')
+      .withIndex('by_room_user', (q) => q.eq('roomId', args.roomId).eq('userId', args.actorId))
+      .first();
+    if (!shooter || !shooter.isAlive) return miss;
 
     const target = await ctx.db
       .query('roomPlayers')
-      .withIndex('by_room_user', (q) => q.eq('roomId', args.roomId).eq('userId', args.targetId))
+      .withIndex('by_room_user', (q) => q.eq('roomId', args.roomId).eq('userId', args.targetId!))
       .first();
-    if (target) {
-      await ctx.db.patch(target._id, {
-        hp: clampedHp,
-        isAlive: !args.isKill,
-        deaths: args.isKill ? target.deaths + 1 : target.deaths,
-        lastSeenAt: Date.now(),
+    if (!target || !target.isAlive) return miss;
+
+    const now = Date.now();
+    const zone = args.zone ?? 'body';
+
+    if (target.isInCover) {
+      await ctx.db.insert('matchEvents', {
+        roomId: args.roomId,
+        type: 'hit_blocked',
+        shotId: args.shotId,
+        actorId: args.actorId,
+        targetId: target.userId,
+        weaponId: weapon.id,
+        damage: 0,
+        nextHp: target.hp,
+        isKill: false,
+        zone,
+        createdAt: now,
       });
+      return { outcome: 'blocked' as const, targetId: target.userId };
     }
 
-    if (args.isKill) {
-      const shooter = await ctx.db
-        .query('roomPlayers')
-        .withIndex('by_room_user', (q) => q.eq('roomId', args.roomId).eq('userId', args.shooterId))
-        .first();
-      if (shooter) {
-        await ctx.db.patch(shooter._id, {
-          kills: shooter.kills + 1,
-          lastSeenAt: Date.now(),
-        });
-      }
+    const damage = zone === 'center' ? Math.round(weapon.damage * CENTER_MULTIPLIER) : weapon.damage;
+    const nextHp = Math.max(0, target.hp - damage);
+    const isKill = nextHp === 0;
+
+    await ctx.db.patch('roomPlayers', target._id, {
+      hp: nextHp,
+      isAlive: !isKill,
+      isInCover: false,
+      deaths: isKill ? target.deaths + 1 : target.deaths,
+    });
+    if (isKill) {
+      await ctx.db.patch('roomPlayers', shooter._id, { kills: shooter.kills + 1 });
     }
+
+    await ctx.db.insert('matchEvents', {
+      roomId: args.roomId,
+      type: 'hit_confirm',
+      shotId: args.shotId,
+      actorId: args.actorId,
+      targetId: target.userId,
+      weaponId: weapon.id,
+      damage,
+      nextHp,
+      isKill,
+      zone,
+      createdAt: now,
+    });
+
+    return { outcome: 'hit' as const, targetId: target.userId, damage, nextHp, isKill, zone };
   },
 });
 
@@ -312,14 +324,14 @@ export const respawnPlayer = mutation({
       .query('roomPlayers')
       .withIndex('by_room_user', (q) => q.eq('roomId', args.roomId).eq('userId', args.userId))
       .first();
-    if (player) {
-      await ctx.db.patch(player._id, {
-        hp: 100,
-        isAlive: true,
-        isInCover: false,
-        lastSeenAt: Date.now(),
-      });
-    }
+    // Respawning refills HP, so only a player the server has eliminated may do it
+    if (!player || player.isAlive) return;
+    await ctx.db.patch('roomPlayers', player._id, {
+      hp: 100,
+      isAlive: true,
+      isInCover: false,
+      lastSeenAt: Date.now(),
+    });
     await ctx.db.insert('matchEvents', {
       roomId: args.roomId,
       type: 'respawn',
